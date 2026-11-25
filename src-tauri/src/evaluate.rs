@@ -63,16 +63,64 @@ struct Line {
 
 impl Line {
     fn strict(&self) -> String {
-        format!("{}|{}|{}|{}|{}", self.date, self.side, self.account, self.sub, self.amount)
+        format!("{}|{}|{}|{}|{}", self.date, self.side, squash(&self.account), squash(&self.sub), self.amount)
     }
     fn loose(&self) -> String {
-        format!("{}|{}|{}|{}", self.date, self.side, self.account, self.amount)
+        format!("{}|{}|{}|{}", self.date, self.side, squash(&self.account), self.amount)
     }
     fn show(&self) -> String {
         let side = if self.side == "debit" { "借方" } else { "貸方" };
         let sub = if self.sub.is_empty() { String::new() } else { format!("/{}", self.sub) };
         format!("{} {} {}{} {}円", self.date, side, self.account, sub, self.amount)
     }
+}
+
+/// 空白(全角含む)を除いた名前
+fn squash(name: &str) -> String {
+    name.chars().filter(|c| !c.is_whitespace() && *c != '\u{3000}').collect()
+}
+
+/// 正解の仕訳(MFでもICSでも同じ形にそろえる)
+struct AnswerEntry {
+    date: String,
+    lines: Vec<Line>,
+}
+
+/// 正解のCSVを読む。MFの仕訳帳のCSVでも、ICSの仕訳CSV(仕訳日記帳・db仕訳形式)でも、見出しから判別する
+fn read_answer(db: &Db, text: &str) -> Result<Vec<AnswerEntry>, String> {
+    let is_ics = text.lines().take(12).any(|l| l.contains("借方ｺｰﾄﾞ"));
+    if is_ics {
+        return Ok(crate::ics::journal::answer_entries(db, text)?
+            .into_iter()
+            .map(|(date, lines)| AnswerEntry {
+                lines: lines
+                    .into_iter()
+                    .map(|(side, account, sub, amount)| Line { date: date.clone(), side, account, sub, amount, tax_code: String::new() })
+                    .collect(),
+                date,
+            })
+            .collect());
+    }
+    // 開始仕訳は、読み取りの時点で除かれる
+    Ok(parse(text)?
+        .entries
+        .into_iter()
+        .map(|e| AnswerEntry {
+            lines: e
+                .lines
+                .iter()
+                .map(|l| Line {
+                    date: e.date.clone(),
+                    side: l.side.to_string(),
+                    account: l.account.clone(),
+                    sub: l.sub.clone().unwrap_or_default(),
+                    amount: l.amount,
+                    tax_code: map_tax(&l.tax_name, l.side).0.to_string(),
+                })
+                .collect(),
+            date: e.date,
+        })
+        .collect())
 }
 
 /// 同じキーの明細を数えて突き合わせる。戻り値は (一致した数, 一致したときの税区分の組, 余った明細のインデックス)
@@ -94,7 +142,7 @@ fn match_lines<'a>(
             Some(i) => {
                 matched += 1;
                 used[i] = true;
-                if answer[i].tax_code != l.tax_code {
+                if !answer[i].tax_code.is_empty() && answer[i].tax_code != l.tax_code {
                     tax_diff += 1;
                 }
             }
@@ -123,23 +171,14 @@ fn pair_lines(answer: &[Line], produced: &[Line], key: impl Fn(&Line) -> String)
 pub fn evaluate(db: &Db, answer_text: &str, from: &str, to: &str) -> Result<EvalReport, String> {
     let in_range = |d: &str| (from.is_empty() || d >= from) && (to.is_empty() || d <= to);
 
-    // 正解(MFの仕訳)。開始仕訳は、読み取りの時点で除かれる
-    let parsed = parse(answer_text)?;
+    // 正解(MFまたはICSの仕訳)
     let mut answer: Vec<Line> = Vec::new();
     let mut answer_owner: Vec<usize> = Vec::new();
     let mut answer_groups: Vec<Vec<String>> = Vec::new();
-    for e in parsed.entries.iter().filter(|e| in_range(&e.date)) {
+    for e in read_answer(db, answer_text)?.into_iter().filter(|e| in_range(&e.date)) {
         let owner = answer_groups.len();
         let mut g = Vec::new();
-        for l in &e.lines {
-            let line = Line {
-                date: e.date.clone(),
-                side: l.side.to_string(),
-                account: l.account.clone(),
-                sub: l.sub.clone().unwrap_or_default(),
-                amount: l.amount,
-                tax_code: map_tax(&l.tax_name, l.side).0.to_string(),
-            };
+        for line in e.lines {
             g.push(line.strict());
             answer.push(line);
             answer_owner.push(owner);
@@ -351,6 +390,40 @@ mod tests {
         assert!(r.touched_missing[0].contains("支払手数料"), "{:?}", r.touched_missing);
         assert_eq!(r.new_entries.len(), 1);
         assert!(r.new_entries[0].contains("新規の支払い"), "{:?}", r.new_entries);
+    }
+
+    #[test]
+    fn ics_journal_csv_can_be_the_answer_and_import_can_stop_at_a_date() {
+        let db = temp_db("ics");
+        db.import_ics_accounts(&[(101, "現　　　　　金".into()), (411, "売　　上　　高".into())]).unwrap();
+        let acc = |n: &str| db.account_by_name(n).unwrap().unwrap().id;
+        let ics = "\"日付\",\"決修\",\"伝票番号\",\"借方ｺｰﾄﾞ\",\"借方名称\",\"借方枝番\",\"借方枝番摘要\",\"貸方ｺｰﾄﾞ\",\"貸方名称\",\"貸方枝番\",\"貸方枝番摘要\",\"金額\",\"摘要\",\"税区分\"\n\
+            2026/09/30,0,,101,現　　　　　金,,,411,売　　上　　高,,,1100,九月売上,11\n\
+            2026/10/31,0,,101,現　　　　　金,,,411,売　　上　　高,,,2200,十月売上,11\n";
+        // 作った仕訳(証憑から): 10/31の現金/売上高 2,200円
+        let e = NewEntry::simple("2026-10-31", "t", (acc("現金"), None), (acc("売上高"), None), 2_200, "taxable_sale", 10, None, None);
+        db.add_entry(&e, "evidence", None, false, None, None).unwrap();
+        // ICSの仕訳CSVが、正解になる(科目名は、ICSの科目コードの対応づけから、Lumoraの科目名になる)
+        let r = evaluate(&db, ics, "2026-10-01", "2026-10-31").unwrap();
+        assert_eq!((r.answer_entries, r.produced_entries), (1, 1));
+        assert_eq!((r.matched_strict, r.exact_entries, r.tax_mismatches), (2, 1, 0), "ICSの正解では、税区分は比べない");
+        // 取込は、「この日付まで」で止められる
+        let client = crate::registry::Client {
+            id: 1,
+            name: "t".into(),
+            kind: "法人".into(),
+            fiscal_end_month: 3,
+            evidence_dir: String::new(),
+            period_from: String::new(),
+            period_to: String::new(),
+        };
+        let db2 = temp_db("ics2");
+        db2.import_ics_accounts(&[(101, "現　　　　　金".into()), (411, "売　　上　　高".into())]).unwrap();
+        let pv = crate::ics::journal::preview(&db2, ics, Some("2026-09-30")).unwrap();
+        assert_eq!((pv.entries, pv.date_to.as_str()), (1, "2026-09-30"));
+        let res = crate::ics::journal::import_journal(&db2, &client, ics, false, Some("2026-09-30")).unwrap();
+        assert_eq!(res.imported, 1);
+        assert!(crate::ics::journal::preview(&db2, ics, Some("2026-05-31")).is_err());
     }
 
     #[test]

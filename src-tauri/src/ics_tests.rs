@@ -238,7 +238,7 @@ fn real_ics_journal_import() {
     let db = temp_db("real_journal");
     db.import_ics_accounts(&parse_ics_accounts(&read(&acc))).unwrap();
     let text = read(&plain);
-    let pv = journal::preview(&db, &text).unwrap();
+    let pv = journal::preview(&db, &text, None).unwrap();
     println!("行数 {} 仕訳 {} 期間 {}〜{}", pv.rows, pv.entries, pv.date_from, pv.date_to);
     for m in &pv.missing {
         println!("  未対応: {} {} ({}回) 候補={:?}", m.code, m.name, m.uses, m.template_id);
@@ -246,7 +246,7 @@ fn real_ics_journal_import() {
     assert!(pv.parse_errors.is_empty(), "{:?}", pv.parse_errors);
 
     // 取込前は、未対応の科目があるので止まる
-    assert!(journal::import_journal(&db, &client, &text, false).is_err());
+    assert!(journal::import_journal(&db, &client, &text, false, None).is_err());
 
     let items: Vec<journal::NewIcsAccount> = pv
         .missing
@@ -254,7 +254,7 @@ fn real_ics_journal_import() {
         .map(|m| journal::NewIcsAccount { code: m.code, name: m.name.clone(), template_id: m.template_id.unwrap() })
         .collect();
     db.add_ics_accounts(&items).unwrap();
-    let r = journal::import_journal(&db, &client, &text, false).unwrap();
+    let r = journal::import_journal(&db, &client, &text, false, None).unwrap();
     println!("取込 {} 件 エラー {:?}", r.imported, r.errors);
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     assert_eq!(r.imported, pv.entries);
@@ -289,8 +289,8 @@ fn real_ics_journal_import() {
     assert_eq!((sum("現金", "debit"), sum("現金", "credit")), (7_806_600, 7_895_538));
 
     // 二重取込は止まり、置き換えなら同じ件数になる
-    assert!(journal::import_journal(&db, &client, &text, false).is_err());
-    let again = journal::import_journal(&db, &client, &text, true).unwrap();
+    assert!(journal::import_journal(&db, &client, &text, false, None).is_err());
+    let again = journal::import_journal(&db, &client, &text, true, None).unwrap();
     assert_eq!(again.replaced, r.imported);
     assert_eq!(db.entries().unwrap().len(), r.imported);
 
@@ -302,14 +302,14 @@ fn real_ics_journal_import() {
     let db2 = temp_db("real_journal_db");
     db2.import_ics_accounts(&parse_ics_accounts(&read(&acc))).unwrap();
     let text2 = read(&dbfmt);
-    let pv2 = journal::preview(&db2, &text2).unwrap();
+    let pv2 = journal::preview(&db2, &text2, None).unwrap();
     let items2: Vec<journal::NewIcsAccount> = pv2
         .missing
         .iter()
         .map(|m| journal::NewIcsAccount { code: m.code, name: m.name.clone(), template_id: m.template_id.unwrap() })
         .collect();
     db2.add_ics_accounts(&items2).unwrap();
-    let r2 = journal::import_journal(&db2, &client, &text2, false).unwrap();
+    let r2 = journal::import_journal(&db2, &client, &text2, false, None).unwrap();
     assert!(r2.errors.is_empty(), "{:?}", r2.errors);
     let unreg = db2
         .entries()
@@ -342,7 +342,7 @@ fn real_ics_opening_balance() {
 
     // 進行期の仕訳の科目を先に追加しておく
     let jtext = read(&plain);
-    let jp = journal::preview(&db, &jtext).unwrap();
+    let jp = journal::preview(&db, &jtext, None).unwrap();
     let add = |missing: &[journal::MissingAccount]| {
         let items: Vec<journal::NewIcsAccount> = missing
             .iter()
@@ -371,7 +371,7 @@ fn real_ics_opening_balance() {
     assert!(opening::import(&db, &client, &tb_text, false, false).is_ok());
     assert!(opening::import(&db, &client, &tb_text, false, false).is_err(), "二重取込は止まる");
     assert!(opening::import(&db, &client, &tb_text, false, true).unwrap().replaced);
-    let r = journal::import_journal(&db, &client, &jtext, false).unwrap();
+    let r = journal::import_journal(&db, &client, &jtext, false, None).unwrap();
     assert!(r.errors.is_empty(), "{:?}", r.errors);
 
     // 開始残高 + 進行期の仕訳 = ICSの進行期試算表の期末残高(税込・貸借対照表)
@@ -431,7 +431,7 @@ fn real_statements_vs_ics() {
     db.import_ics_accounts(&parse_ics_accounts(&read(&acc))).unwrap();
     let (jtext, tbtext) = (read(&plain), read(&tb));
     for missing in [
-        journal::preview(&db, &jtext).unwrap().missing,
+        journal::preview(&db, &jtext, None).unwrap().missing,
         opening::preview(&db, &client, &tbtext, false).unwrap().missing,
     ] {
         let items: Vec<journal::NewIcsAccount> = missing
@@ -441,7 +441,7 @@ fn real_statements_vs_ics() {
         db.add_ics_accounts(&items).unwrap();
     }
     opening::import(&db, &client, &tbtext, false, false).unwrap();
-    assert!(journal::import_journal(&db, &client, &jtext, false).unwrap().errors.is_empty());
+    assert!(journal::import_journal(&db, &client, &jtext, false, None).unwrap().errors.is_empty());
     // 税抜経理の課税事業者・原則課税
     db.save_tax_setting(crate::db::TaxSetting { method: "exclusive".into(), ..taxable_standard() }).unwrap();
 

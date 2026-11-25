@@ -377,9 +377,10 @@ async fn ics_journal_preview(
     state: State<'_, AppState>,
     client_id: i64,
     path: String,
+    until: Option<String>,
 ) -> Result<ics::journal::JournalPreview, String> {
     let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
-    ics::journal::preview(&state.open_db(client_id)?, &text)
+    ics::journal::preview(&state.open_db(client_id)?, &text, until.as_deref())
 }
 
 #[derive(serde::Deserialize)]
@@ -410,10 +411,11 @@ async fn import_ics_journal(
     client_id: i64,
     path: String,
     replace: bool,
+    until: Option<String>,
 ) -> Result<ics::journal::JournalImportResult, String> {
     let client = state.registry.lock().unwrap().get(client_id)?;
     let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
-    ics::journal::import_journal(&state.open_db(client_id)?, &client, &text, replace)
+    ics::journal::import_journal(&state.open_db(client_id)?, &client, &text, replace, until.as_deref())
 }
 
 /// 開始残高(ICSの試算表の貸借対照表)の内容確認

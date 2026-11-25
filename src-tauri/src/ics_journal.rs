@@ -350,8 +350,54 @@ impl Db {
 }
 
 /// 取込前の確認: 件数・期間・Lumoraに対応する科目がないICSの科目
-pub fn preview(db: &Db, text: &str) -> Result<JournalPreview, String> {
+/// 「この日付まで」の指定があれば、それより後の行を除く(空なら、すべて)
+fn limit_until(mut parsed: Parsed, until: Option<&str>) -> Result<Parsed, String> {
+    if let Some(u) = until.map(|u| u.trim()).filter(|u| !u.is_empty()) {
+        parsed.rows.retain(|r| r.date.as_str() <= u);
+        if parsed.rows.is_empty() {
+            return Err(format!("{u} までの仕訳がありません"));
+        }
+    }
+    Ok(parsed)
+}
+
+/// 照合の正解として使うために、ICSの仕訳CSVを、仕訳ごとの明細(貸借・科目名・補助科目名・金額)にする。
+/// 科目名は、Lumoraの科目名(ICSの科目コードの対応づけから)。諸口の行は含めない
+pub fn answer_entries(db: &Db, text: &str) -> Result<Vec<(String, Vec<(String, String, String, i64)>)>, String> {
     let parsed = parse_journal(text)?;
+    let accounts = db.accounts().map_err(|e| e.to_string())?;
+    let mut names: HashMap<i64, String> = HashMap::new();
+    let mut out = Vec::new();
+    for g in group_rows(&parsed.rows) {
+        let first = &parsed.rows[g[0]];
+        let mut lines = Vec::new();
+        for &i in &g {
+            let r = &parsed.rows[i];
+            for (side, s) in [("debit", &r.dr), ("credit", &r.cr)] {
+                if s.code == SHOKUCHI {
+                    continue;
+                }
+                let name = match names.get(&s.code) {
+                    Some(n) => n.clone(),
+                    None => {
+                        let n = match resolve_code(db, &accounts, s.code, &s.name)? {
+                            Some(id) => accounts.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default(),
+                            None => normalize(&s.name),
+                        };
+                        names.insert(s.code, n.clone());
+                        n
+                    }
+                };
+                lines.push((side.to_string(), name, s.branch_name.clone(), r.amount));
+            }
+        }
+        out.push((first.date.clone(), lines));
+    }
+    Ok(out)
+}
+
+pub fn preview(db: &Db, text: &str, until: Option<&str>) -> Result<JournalPreview, String> {
+    let parsed = limit_until(parse_journal(text)?, until)?;
     let accounts = db.accounts().map_err(|e| e.to_string())?;
     let mut used: Vec<(i64, String, usize)> = Vec::new();
     for r in &parsed.rows {
@@ -421,8 +467,8 @@ fn group_rows(rows: &[JRow]) -> Vec<Vec<usize>> {
 }
 
 /// ICSの仕訳CSVを取り込む。取り込んだ仕訳は確定済み(source = "ics")になる
-pub fn import_journal(db: &Db, client: &Client, text: &str, replace: bool) -> Result<JournalImportResult, String> {
-    let parsed = parse_journal(text)?;
+pub fn import_journal(db: &Db, client: &Client, text: &str, replace: bool, until: Option<&str>) -> Result<JournalImportResult, String> {
+    let parsed = limit_until(parse_journal(text)?, until)?;
     let accounts = db.accounts().map_err(|e| e.to_string())?;
     let existing = db.count_ics_entries().map_err(|e| e.to_string())?;
     if existing > 0 && !replace {

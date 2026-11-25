@@ -108,6 +108,8 @@ export default function IcsTab({ client, accounts, subs, entries, onChanged }: P
   const [importDetail, setImportDetail] = useState<string[]>([]);
   // ICSの進行期データの取込
   const [jPath, setJPath] = useState("");
+  // 取り込む日付の上限(空欄=すべて)。テスト用の顧問先で、途中の月までを取り込むときに使う
+  const [jUntil, setJUntil] = useState("");
   const [jPreview, setJPreview] = useState<JournalPreview | null>(null);
   // 開始残高の取込
   const [oPath, setOPath] = useState("");
@@ -426,13 +428,18 @@ export default function IcsTab({ client, accounts, subs, entries, onChanged }: P
         枝番は、仕訳に出てくる番号と名称から補助科目を自動で作ります。複合仕訳は伝票番号でまとめます。
         開始残高(前期繰越)は取り込まないので、必要なら「仕訳入力」から入れてください。
       </p>
+      <div className="row" style={{ alignItems: "center", marginBottom: 6 }}>
+        <span>この日付まで</span>
+        <input type="date" value={jUntil} onChange={(e) => setJUntil(e.target.value)} />
+        <span className="sub">(空欄ならすべて。テスト用の顧問先で、途中の月までを取り込むときに、先に指定します)</span>
+      </div>
       <button
         style={{ marginLeft: 0 }}
         onClick={() =>
           run("内容の確認", async () => {
             const path = await pickFile("ICSの仕訳CSV", ["csv", "CSV"]);
             if (!path) return;
-            const pv = await api.icsJournalPreview(client.id, path);
+            const pv = await api.icsJournalPreview(client.id, path, jUntil);
             setJPath(path);
             setJPreview(pv);
             setImportDetail(pv.parse_errors);
@@ -453,7 +460,7 @@ export default function IcsTab({ client, accounts, subs, entries, onChanged }: P
               onAdd={(items) =>
                 run("科目の追加", async () => {
                   const n = await api.addIcsAccounts(client.id, items);
-                  setJPreview(await api.icsJournalPreview(client.id, jPath));
+                  setJPreview(await api.icsJournalPreview(client.id, jPath, jUntil));
                   return `科目を追加しました(新規 ${n} 件。残りは既存の科目に対応づけました)`;
                 })
               }
@@ -470,7 +477,7 @@ export default function IcsTab({ client, accounts, subs, entries, onChanged }: P
                 style={{ marginLeft: 0 }}
                 onClick={() =>
                   run("ICS仕訳の取込", async () => {
-                    const r = await api.importIcsJournal(client.id, jPath, jPreview.existing_ics > 0);
+                    const r = await api.importIcsJournal(client.id, jPath, jPreview.existing_ics > 0, jUntil);
                     setImportDetail(r.errors);
                     setJPreview(null);
                     return `${r.imported} 件を取り込みました(置き換えた件数: ${r.replaced} 件、エラー: ${r.errors.length} 件)`;

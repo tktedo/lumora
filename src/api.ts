@@ -301,12 +301,12 @@ export const api = {
     invoke<BranchImportResult>("import_ics_branches", { clientId, path }),
   importEntriesFile: (clientId: number, path: string) =>
     invoke<ImportResult>("import_entries_file", { clientId, path }),
-  icsJournalPreview: (clientId: number, path: string) =>
-    invoke<JournalPreview>("ics_journal_preview", { clientId, path }),
+  icsJournalPreview: (clientId: number, path: string, until?: string) =>
+    invoke<JournalPreview>("ics_journal_preview", { clientId, path, until: until || null }),
   addIcsAccounts: (clientId: number, items: { code: number; name: string; template_id: number }[]) =>
     invoke<number>("add_ics_accounts", { clientId, items }),
-  importIcsJournal: (clientId: number, path: string, replace: boolean) =>
-    invoke<JournalImportResult>("import_ics_journal", { clientId, path, replace }),
+  importIcsJournal: (clientId: number, path: string, replace: boolean, until?: string) =>
+    invoke<JournalImportResult>("import_ics_journal", { clientId, path, replace, until: until || null }),
   icsOpeningPreview: (clientId: number, path: string, usePrevious: boolean) =>
     invoke<OpeningPreview>("ics_opening_preview", { clientId, path, usePrevious }),
   importIcsOpening: (clientId: number, path: string, usePrevious: boolean, replace: boolean) =>
