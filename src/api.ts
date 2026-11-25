@@ -77,8 +77,8 @@ export type Entry = {
   description: string;
   /** 借方合計 */
   amount: number;
-  /** manual=手入力 / evidence=証憑から / ics=ICSから取込(ICSへは出力しない) */
-  source: "manual" | "evidence" | "ics" | "ics_opening";
+  /** manual=手入力 / evidence=証憑から / ics=ICSから取込(ICSへは出力しない) / mf=MFから取込(MFへは出力しない) */
+  source: "manual" | "evidence" | "ics" | "ics_opening" | "mf";
   evidence_id: number | null;
   needs_review: boolean;
   confidence: number | null;
@@ -182,6 +182,42 @@ export type OpeningPreview = {
   missing: MissingAccount[];
   existing: boolean;
 };
+/** MFの仕訳(仕訳帳のエクスポート)を取り込む前の確認 */
+export type MfJournalPreview = {
+  entries: number;
+  rows: number;
+  skipped_opening_rows: number;
+  date_from: string;
+  date_to: string;
+  new_accounts: string[];
+  renamed_accounts: string[];
+  new_subs: number;
+  unknown_tax: string[];
+  existing: number;
+  warnings: string[];
+};
+export type MfJournalResult = {
+  entries: number;
+  rows: number;
+  replaced: number;
+  created_accounts: number;
+  renamed_accounts: number;
+  created_subs: number;
+  skipped: number;
+  skipped_reasons: string[];
+  unknown_tax: string[];
+  warnings: string[];
+};
+/** MFの開始残高CSVを取り込む前の確認(作る科目・補助科目の数、貸借の合計) */
+export type MfOpeningPreview = {
+  date: string;
+  lines: number;
+  debit_total: number;
+  credit_total: number;
+  new_accounts: string[];
+  new_subs: number;
+  existing: boolean;
+};
 export type OpeningImportResult = { lines: number; total: number; replaced: boolean };
 export type FsLine = {
   label: string;
@@ -247,12 +283,25 @@ export const api = {
     invoke<OpeningPreview>("ics_opening_preview", { clientId, path, usePrevious }),
   importIcsOpening: (clientId: number, path: string, usePrevious: boolean, replace: boolean) =>
     invoke<OpeningImportResult>("import_ics_opening", { clientId, path, usePrevious, replace }),
+  mfJournalPreview: (clientId: number, path: string) =>
+    invoke<MfJournalPreview>("mf_journal_preview", { clientId, path }),
+  importMfJournal: (clientId: number, path: string) =>
+    invoke<MfJournalResult>("import_mf_journal", { clientId, path }),
+  mfOpeningPreview: (clientId: number, path: string) =>
+    invoke<MfOpeningPreview>("mf_opening_preview", { clientId, path }),
+  importMfOpening: (clientId: number, path: string) =>
+    invoke<OpeningImportResult>("import_mf_opening", { clientId, path }),
+  saveOpening: (
+    clientId: number,
+    lines: { account_id: number; sub_id: number | null; side: Side; amount: number }[],
+  ) => invoke<OpeningImportResult>("save_opening", { clientId, lines }),
   financialStatements: (clientId: number, from: string, to: string, taxView: TaxView) =>
     invoke<Statements>("financial_statements", { clientId, from, to, taxView }),
   exportIcs: (clientId: number, path: string, from: string, to: string) =>
     invoke<ExportResult>("export_ics", { clientId, path, from, to }),
   exportMf: (clientId: number, path: string, from: string, to: string) =>
     invoke<ExportResult>("export_mf", { clientId, path, from, to }),
+  saveTextFile: (path: string, content: string) => invoke<void>("save_text_file", { path, content }),
 
   trialBalance: (clientId: number, fyStart: string, from: string, to: string, taxView: TaxView) =>
     invoke<TrialBalanceData>("trial_balance", { clientId, fyStart, from, to, taxView }),

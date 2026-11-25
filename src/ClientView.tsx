@@ -10,12 +10,13 @@ import TaxSettings, { summarize } from "./TaxSettings";
 import Review from "./Review";
 import IcsTab from "./IcsTab";
 import MfTab from "./MfTab";
+import OpeningBalance from "./OpeningBalance";
 import ClosingTab from "./ClosingTab";
 import FinancialStatements from "./FinancialStatements";
 import type { Preset } from "./EntryForm";
 import { effectiveTaxSetting, fiscalYearOf, ymd } from "./util";
 
-type Tab = "overview" | "review" | "input" | "journal" | "tb" | "closing" | "fs" | "tax" | "evidence" | "ics" | "mf" | "claude";
+type Tab = "overview" | "review" | "input" | "journal" | "tb" | "closing" | "fs" | "tax" | "evidence" | "ics" | "mf" | "opening" | "claude";
 
 /** 左のサイドバー(グループごとに並べる) */
 const SIDEBAR: { group: string | null; items: { id: Tab; label: string }[] }[] = [
@@ -40,6 +41,7 @@ const SIDEBAR: { group: string | null; items: { id: Tab; label: string }[] }[] =
     items: [
       { id: "closing", label: "決算整理" },
       { id: "tax", label: "消費税" },
+      { id: "opening", label: "開始残高" },
     ],
   },
   {
@@ -162,6 +164,8 @@ export default function ClientView({ client, refreshKey, onClientUpdated, onOpen
             editing={editing}
             preset={preset}
             onSaved={reload}
+            recent={entries}
+            onEditEntry={startEdit}
             onDoneEditing={() => { setEditing(null); setTab(returnTab); }}
             onDonePreset={() => { setPreset(null); setTab("closing"); }}
           />
@@ -193,7 +197,8 @@ export default function ClientView({ client, refreshKey, onClientUpdated, onOpen
         {tab === "ics" && (
           <IcsTab client={client} accounts={accounts} subs={subs} entries={entries} onChanged={reload} />
         )}
-        {tab === "mf" && <MfTab client={client} entries={entries} />}
+        {tab === "mf" && <MfTab client={client} entries={entries} onChanged={reload} />}
+        {tab === "opening" && <OpeningBalance client={client} accounts={accounts} subs={subs} entries={entries} onChanged={reload} />}
         {tab === "claude" && <ClaudePanel clientId={client.id} onOpenSettings={onOpenSettings} />}
       </div>
       </div>

@@ -13,6 +13,11 @@ export type Row = {
   bal: number; // 期間残高
   ratio: number | null; // 構成比(%)
   ratioEligible: boolean;
+  /** 科目行: 科目のID。補助科目があるとき hasSubs が true */
+  accountId?: number;
+  hasSubs?: boolean;
+  /** 補助科目の行: 親の科目のID(開閉の対象) */
+  parent?: number;
 };
 
 type Cols = { pre: number; dr: number; cr: number; bal: number; preNet: number; balNet: number };
@@ -164,14 +169,19 @@ function renderCat(node: CatNode, ctx: Ctx): Rendered {
     ctx.used.add(a.id);
     if (isZero(a.total)) continue;
     any = true;
-    rows.push(mkRow("account", a.name, a.total, true));
-    sum = addCols(sum, a.total);
     const hasSub = a.subs.some((s) => s.id !== null);
+    const accRow = mkRow("account", a.name, a.total, true);
+    accRow.accountId = a.id;
+    accRow.hasSubs = hasSub;
+    rows.push(accRow);
+    sum = addCols(sum, a.total);
     if (hasSub) {
       const subs = [...a.subs].sort((x, y) => (x.id ?? Infinity) - (y.id ?? Infinity));
       for (const s of subs) {
         if (isZero(s.cols)) continue;
-        rows.push(mkRow("sub", s.name ?? "補助科目なし", s.cols, false));
+        const subRow = mkRow("sub", s.name ?? "補助科目なし", s.cols, false);
+        subRow.parent = a.id;
+        rows.push(subRow);
       }
     }
   }

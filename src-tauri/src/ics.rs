@@ -35,7 +35,7 @@ pub fn decode_text(bytes: &[u8]) -> String {
 }
 
 /// 1行をCSVのフィールドに分ける(二重引用符に対応)
-fn split_csv(line: &str) -> Vec<String> {
+pub(crate) fn split_csv(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;

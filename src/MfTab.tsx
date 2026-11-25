@@ -1,15 +1,17 @@
 import { useState } from "react";
-import { save } from "@tauri-apps/plugin-dialog";
-import { api, type Client, type Entry, type ExportResult } from "./api";
+import { ask, open, save } from "@tauri-apps/plugin-dialog";
+import { api, type Client, type Entry, type ExportResult, type MfJournalResult } from "./api";
 import { fiscalRange } from "./util";
 
 type Props = {
   client: Client;
   entries: Entry[];
+  /** 取り込んだあとに、科目・補助科目・仕訳を読み直す */
+  onChanged: () => Promise<void>;
 };
 
 /** マネーフォワード クラウド会計へ取り込むCSVを出力する */
-export default function MfTab({ client, entries }: Props) {
+export default function MfTab({ client, entries, onChanged }: Props) {
   const fy = client.period_from && client.period_to
     ? { from: client.period_from, to: client.period_to }
     : fiscalRange(client.fiscal_end_month);
@@ -19,8 +21,10 @@ export default function MfTab({ client, entries }: Props) {
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // ICSから取り込んだ仕訳・開始残高はMFには出力しない
-  const range = entries.filter((e) => e.date >= from && e.date <= to && !e.source.startsWith("ics"));
+  // ICSから取り込んだ仕訳・開始残高、MFから取り込んだ仕訳は、MFには出力しない(すでにMFにある)
+  const range = entries.filter((e) => e.date >= from && e.date <= to && !e.source.startsWith("ics") && e.source !== "mf");
+  const imported = entries.filter((e) => e.source === "mf").length;
+  const [importResult, setImportResult] = useState<MfJournalResult | null>(null);
   const confirmed = range.filter((e) => e.confirmed).length;
   const unconfirmed = range.length - confirmed;
 
@@ -37,6 +41,39 @@ export default function MfTab({ client, entries }: Props) {
       const r = await api.exportMf(client.id, path, from, to);
       setResult(r);
       setMsg({ ok: true, text: `${r.entries}件の仕訳(${r.rows}行)を出力しました: ${path}` });
+    } catch (e) {
+      setMsg({ ok: false, text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** MFの「仕訳帳」のエクスポートCSVを読み込んで、確定済みの仕訳として取り込む */
+  const importJournal = async () => {
+    setMsg(null);
+    setImportResult(null);
+    const path = await open({ multiple: false, filters: [{ name: "CSV", extensions: ["csv"] }] });
+    if (!path || Array.isArray(path)) return;
+    setBusy(true);
+    try {
+      const p = await api.mfJournalPreview(client.id, path);
+      const lines = [
+        `${p.entries}件の仕訳(${p.rows}行)を、確定済みで取り込みます。`,
+        `期間: ${p.date_from} 〜 ${p.date_to}`,
+        p.skipped_opening_rows > 0 ? `開始仕訳(${p.skipped_opening_rows}行)は、取り込みません(開始残高で取り込みます)。` : "",
+        `新しく作る科目: ${p.new_accounts.length ? p.new_accounts.join("、") : "なし"}`,
+        p.renamed_accounts.length ? `科目名をMFに合わせる: ${p.renamed_accounts.join("、")}` : "",
+        `新しく作る補助科目: ${p.new_subs}件`,
+        p.unknown_tax.length ? `変換できない税区分(対象外として取り込む): ${p.unknown_tax.join("、")}` : "",
+        p.warnings.length ? `\n確認してください:\n${p.warnings.map((w) => "・" + w).join("\n")}` : "",
+        p.existing > 0 ? `\n前回のMF取込分(${p.existing}件)は、置き換わります。` : "",
+      ].filter(Boolean);
+      const ok = await ask(lines.join("\n"), { title: "MFの仕訳を取り込む", kind: "warning" });
+      if (!ok) return;
+      const r = await api.importMfJournal(client.id, path);
+      setImportResult(r);
+      setMsg({ ok: true, text: `${r.entries}件の仕訳を取り込みました(${r.rows}行)。` });
+      await onChanged();
     } catch (e) {
       setMsg({ ok: false, text: String(e) });
     } finally {
@@ -66,6 +103,25 @@ export default function MfTab({ client, entries }: Props) {
         MF用CSVを出力…
       </button>
 
+      <h3 style={{ marginTop: 28 }}>MFの仕訳を取り込む</h3>
+      <p className="sub">
+        MFにすでに入力してある仕訳を、Lumoraに取り込みます(MFの「仕訳帳」→「エクスポート」のCSV)。確定済みで取り込み、MFへの出力の対象にはしません。
+        先に、「開始残高」タブで、MFの開始残高を取り込んでおいてください。
+      </p>
+      <button onClick={importJournal} disabled={busy}>MFの仕訳CSVから取り込む…</button>
+      {imported > 0 && <span className="sub" style={{ marginLeft: 10 }}>取込済みのMF仕訳: {imported}件(取り込み直すと置き換わります)</span>}
+      {importResult && (
+        <ul className="sub">
+          <li>作った科目 {importResult.created_accounts}件・科目名の変更 {importResult.renamed_accounts}件・作った補助科目 {importResult.created_subs}件</li>
+          {importResult.skipped > 0 && <li className="bad">取り込めなかった仕訳 {importResult.skipped}件</li>}
+          {importResult.skipped_reasons.map((r, i) => <li key={i}>{r}</li>)}
+          {importResult.unknown_tax.length > 0 && <li>変換できなかった税区分: {importResult.unknown_tax.join("、")}</li>}
+          {importResult.warnings.length > 0 && <li>確認してください(MFのデータの見直し):</li>}
+          {importResult.warnings.map((w, i) => <li key={"w" + i} style={{ marginLeft: 16 }}>{w}</li>)}
+        </ul>
+      )}
+
+      <h3 style={{ marginTop: 28 }}>出力の仕様</h3>
       <ul className="sub">
         <li>文字コードはShift-JIS、日付は「2026/10/31」の形式です。</li>
         <li>1つの仕訳は、同じ「取引No」の複数行で出力します(複合仕訳も同じ取引Noにまとまります)。</li>

@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
-import { api, type Account, type Client, type Entry, type EntryLine, type Side } from "./api";
-import { fiscalRange, isTaxable, sideLabel, taxLabel, yen } from "./util";
+import { api, type Account, type Client, type Entry, type EntryLine, type Side, type TaxCode } from "./api";
+import { fiscalRange, isTaxable, sideLabel, TAX_CODES, taxLabel, yen } from "./util";
 
 type Props = {
   client: Client;
@@ -13,7 +13,21 @@ type Props = {
 
 type StatusFilter = "" | "draft" | "done" | "review";
 
-/** 仕訳の一覧。期間・科目・キーワード・状態で絞り込み、チェックした仕訳をまとめて削除・確定・確定解除できる */
+const ASSET_CATS = new Set([
+  "現金及び預金", "売上債権", "有価証券", "棚卸資産", "その他流動資産",
+  "有形固定資産", "無形固定資産", "投資その他の資産", "繰延資産", "諸口",
+]);
+const REVENUE_CATS = new Set(["売上高", "営業外収益", "特別利益"]);
+const PAGE_SIZES = [50, 100, 200];
+
+/** 科目名の色分け(MFと同じ考え方: 資産=緑、負債・純資産=紫、収益=青、費用=橙) */
+function accClass(a: Account | undefined): string {
+  if (!a) return "";
+  if (a.report === "貸借対照表") return ASSET_CATS.has(a.category) ? "acc-asset" : "acc-liab";
+  return REVENUE_CATS.has(a.category) ? "acc-rev" : "acc-exp";
+}
+
+/** 仕訳の一覧。期間・科目・税区分・金額・キーワード・状態で絞り込み、チェックした仕訳をまとめて削除・確定・確定解除できる */
 export default function Journal({ client, accounts, entries, onChanged, onEdit }: Props) {
   const clientId = client.id;
   // 既定は当期の1年間(会計期間が設定されていればその期間)
@@ -21,17 +35,32 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
   const [from, setFrom] = useState(initial.from);
   const [to, setTo] = useState(initial.to);
   const [accountId, setAccountId] = useState("");
+  const [debitId, setDebitId] = useState("");
+  const [creditId, setCreditId] = useState("");
+  const [taxCode, setTaxCode] = useState<"" | TaxCode>("");
+  const [amountMin, setAmountMin] = useState("");
+  const [amountMax, setAmountMax] = useState("");
   const [keyword, setKeyword] = useState("");
   const [status, setStatus] = useState<StatusFilter>("");
+  const [pageSize, setPageSize] = useState(50);
+  const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const accById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
+
   const shown = useMemo(() => {
     const kw = keyword.trim();
+    const min = amountMin === "" ? null : Number(amountMin);
+    const max = amountMax === "" ? null : Number(amountMax);
     return entries
       .filter((e) => (!from || e.date >= from) && (!to || e.date <= to))
       .filter((e) => !accountId || e.lines.some((l) => String(l.account_id) === accountId))
+      .filter((e) => !debitId || e.lines.some((l) => l.side === "debit" && String(l.account_id) === debitId))
+      .filter((e) => !creditId || e.lines.some((l) => l.side === "credit" && String(l.account_id) === creditId))
+      .filter((e) => !taxCode || e.lines.some((l) => l.tax_code === taxCode))
+      .filter((e) => (min === null || e.amount >= min) && (max === null || e.amount <= max))
       .filter((e) => {
         if (!kw) return true;
         const text = e.description + e.lines.map((l) => sideLabel(l.account, l.sub)).join(" ");
@@ -39,12 +68,18 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
       })
       .filter((e) => (status === "draft" ? !e.confirmed : status === "done" ? e.confirmed : status === "review" ? e.needs_review : true))
       .sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
-  }, [entries, from, to, accountId, keyword, status]);
+  }, [entries, from, to, accountId, debitId, creditId, taxCode, amountMin, amountMax, keyword, status]);
 
-  const shownIds = new Set(shown.map((e) => e.id));
+  // 条件を変えたら1ページ目に戻す
+  useEffect(() => setPage(1), [from, to, accountId, debitId, creditId, taxCode, amountMin, amountMax, keyword, status, pageSize]);
+  const pageCount = Math.max(1, Math.ceil(shown.length / pageSize));
+  const cur = Math.min(page, pageCount);
+  const pageRows = shown.slice((cur - 1) * pageSize, cur * pageSize);
+
   const picked = shown.filter((e) => selected.has(e.id));
   const allUnconfirmed = picked.length > 0 && picked.every((e) => !e.confirmed);
   const allConfirmed = picked.length > 0 && picked.every((e) => e.confirmed);
+  const mixed = picked.length > 0 && !allUnconfirmed && !allConfirmed;
 
   const toggle = (id: number, on: boolean) =>
     setSelected((s) => {
@@ -56,7 +91,7 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
   const toggleAll = (on: boolean) =>
     setSelected((s) => {
       const n = new Set(s);
-      shown.forEach((e) => (on ? n.add(e.id) : n.delete(e.id)));
+      pageRows.forEach((e) => (on ? n.add(e.id) : n.delete(e.id)));
       return n;
     });
 
@@ -107,10 +142,22 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
     setFrom(initial.from);
     setTo(initial.to);
     setAccountId("");
+    setDebitId("");
+    setCreditId("");
+    setTaxCode("");
+    setAmountMin("");
+    setAmountMax("");
     setKeyword("");
     setStatus("");
   };
-  const mixed = picked.length > 0 && !allUnconfirmed && !allConfirmed;
+  const accSelect = (value: string, set: (v: string) => void) => (
+    <select value={value} onChange={(e) => set(e.target.value)}>
+      <option value="">全て</option>
+      {accounts.map((a) => (
+        <option key={a.id} value={a.id}>{a.name}</option>
+      ))}
+    </select>
+  );
 
   return (
     <div>
@@ -122,28 +169,64 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
           <input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
         </div>
         <div>
-          <label>勘定科目</label>
-          <select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
-            <option value="">すべて</option>
-            {accounts.map((a) => (
-              <option key={a.id} value={a.id}>{a.name}</option>
+          <label>借方勘定科目</label>
+          {accSelect(debitId, setDebitId)}
+        </div>
+        <div>
+          <label>貸方勘定科目</label>
+          {accSelect(creditId, setCreditId)}
+        </div>
+        <div>
+          <label>勘定科目(借貸どちらか)</label>
+          {accSelect(accountId, setAccountId)}
+        </div>
+        <div>
+          <label>税区分</label>
+          <select value={taxCode} onChange={(e) => setTaxCode(e.target.value as "" | TaxCode)}>
+            <option value="">全て</option>
+            {TAX_CODES.map((t) => (
+              <option key={t.code} value={t.code}>{t.label}</option>
             ))}
           </select>
         </div>
         <div>
-          <label>キーワード</label>
-          <input value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="摘要・科目・補助科目" />
+          <label>金額</label>
+          <input type="number" min="0" style={{ width: 100 }} value={amountMin} onChange={(e) => setAmountMin(e.target.value)} placeholder="以上" />
+          <span> 〜 </span>
+          <input type="number" min="0" style={{ width: 100 }} value={amountMax} onChange={(e) => setAmountMax(e.target.value)} placeholder="以下" />
+        </div>
+        <div>
+          <label>摘要・補助科目</label>
+          <input value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="キーワード" />
         </div>
         <div>
           <label>状態</label>
           <select value={status} onChange={(e) => setStatus(e.target.value as StatusFilter)}>
-            <option value="">すべて</option>
+            <option value="">全て</option>
             <option value="draft">未確定</option>
             <option value="done">確定済み</option>
             <option value="review">要確認</option>
           </select>
         </div>
-        <button onClick={clear}>条件をクリア</button>
+        <button onClick={clear}>クリア</button>
+      </div>
+
+      <div className="jr-pager">
+        <button disabled={cur <= 1} onClick={() => setPage(cur - 1)}>＜</button>
+        {pageNumbers(cur, pageCount).map((p, i) =>
+          p === 0 ? (
+            <span key={i} className="sub">…</span>
+          ) : (
+            <button key={i} className={p === cur ? "on" : ""} onClick={() => setPage(p)}>{p}</button>
+          ),
+        )}
+        <button disabled={cur >= pageCount} onClick={() => setPage(cur + 1)}>＞</button>
+        <select value={pageSize} onChange={(e) => setPageSize(Number(e.target.value))}>
+          {PAGE_SIZES.map((n) => (
+            <option key={n} value={n}>{n}件/ページ</option>
+          ))}
+        </select>
+        <span className="sub">検索結果 {shown.length} 件</span>
       </div>
 
       {error && <div className="error">{error}</div>}
@@ -153,7 +236,7 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
           <b>{picked.length}件を選択中</b>
           <button disabled={busy || !allUnconfirmed} onClick={confirmPicked}>確定</button>
           <button disabled={busy || !allConfirmed} onClick={unconfirmPicked}>確定解除</button>
-          <button className="danger" disabled={busy || !allUnconfirmed} onClick={removePicked}>削除</button>
+          <button className="danger" disabled={busy || !allUnconfirmed} onClick={removePicked}>一括削除</button>
           <span className="sub">
             {mixed
               ? "確定済みと未確定が混ざっています"
@@ -170,22 +253,22 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
             <th style={{ width: 28 }}>
               <input
                 type="checkbox"
-                checked={shown.length > 0 && shown.every((e) => selected.has(e.id))}
+                checked={pageRows.length > 0 && pageRows.every((e) => selected.has(e.id))}
                 onChange={(e) => toggleAll(e.target.checked)}
               />
             </th>
-            <th>日付</th><th>摘要</th><th>借方</th><th>貸方</th><th className="num">金額</th><th>税区分</th><th>入力元・状態</th><th />
+            <th>取引日</th><th>摘要</th><th>借方勘定科目 / 補助科目</th><th>貸方勘定科目 / 補助科目</th><th className="num">金額</th><th>税区分 / インボイス</th><th>入力元・状態</th><th />
           </tr>
         </thead>
         <tbody>
-          {shown.map((e) => (
+          {pageRows.map((e) => (
             <tr
               key={e.id}
               className={(e.needs_review ? "review" : e.confirmed ? "confirmed" : "") + (selected.has(e.id) ? " picked" : "")}
               onDoubleClick={() => { if (!e.confirmed) onEdit(e); }}
             >
               <td>
-                <input type="checkbox" checked={selected.has(e.id) && shownIds.has(e.id)} onChange={(ev) => toggle(e.id, ev.target.checked)} />
+                <input type="checkbox" checked={selected.has(e.id)} onChange={(ev) => toggle(e.id, ev.target.checked)} />
               </td>
               <td>{e.date}</td>
               <td>{e.description}</td>
@@ -193,7 +276,8 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
                 <td key={side}>
                   {sideLines(e, side).map((l) => (
                     <div key={l.id}>
-                      {sideLabel(l.account, l.sub)}
+                      <span className={accClass(accById.get(l.account_id))}>{l.account}</span>
+                      {l.sub && <span className="sub"> / {l.sub}</span>}
                       {e.lines.length > 2 && <span className="sub"> {yen(l.amount)}</span>}
                     </div>
                   ))}
@@ -212,7 +296,7 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
               </td>
               <td>
                 <span className={"badge " + (e.source === "evidence" ? "auto" : "manual")}>
-                  {e.source === "evidence" ? "自動" : e.source === "ics" ? "ICS取込" : e.source === "ics_opening" ? "開始残高" : "手入力"}
+                  {e.source === "evidence" ? "自動" : e.source === "ics" ? "ICS取込" : e.source === "ics_opening" ? "開始仕訳" : e.source === "mf" ? "MF取込" : "手入力"}
                 </span>
                 {e.needs_review && <span className="badge warn">要確認</span>}
                 {e.closing && <span className="badge auto">決算整理</span>}
@@ -230,7 +314,7 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
               </td>
             </tr>
           ))}
-          {shown.length === 0 && <tr><td colSpan={9} className="empty">条件に合う仕訳がありません</td></tr>}
+          {pageRows.length === 0 && <tr><td colSpan={9} className="empty">条件に合う仕訳がありません</td></tr>}
         </tbody>
       </table>
       <div className="jr-sum">
@@ -240,4 +324,17 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
       </div>
     </div>
   );
+}
+
+/** ページ番号の並び(0は省略記号)。例: 1 2 3 … 34 */
+function pageNumbers(cur: number, count: number): number[] {
+  if (count <= 8) return Array.from({ length: count }, (_, i) => i + 1);
+  const set = new Set([1, 2, count, count - 1, cur - 1, cur, cur + 1].filter((p) => p >= 1 && p <= count));
+  const list = [...set].sort((a, b) => a - b);
+  const out: number[] = [];
+  list.forEach((p, i) => {
+    if (i > 0 && p - list[i - 1] > 1) out.push(0);
+    out.push(p);
+  });
+  return out;
 }

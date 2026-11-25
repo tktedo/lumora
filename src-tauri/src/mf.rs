@@ -103,8 +103,8 @@ pub fn build_export(db: &Db, from: &str, to: &str) -> Result<(Vec<u8>, ExportRes
         .entries()
         .map_err(|e| e.to_string())?
         .into_iter()
-        // ICSから取り込んだ仕訳・開始残高はMFには出さない
-        .filter(|e| e.confirmed && !e.source.starts_with("ics") && e.date.as_str() >= from && e.date.as_str() <= to)
+        // ICSから取り込んだ仕訳・開始残高、MFから取り込んだ仕訳は、MFには出さない(すでにMFにある)
+        .filter(|e| e.confirmed && !e.source.starts_with("ics") && e.source != "mf" && e.date.as_str() >= from && e.date.as_str() <= to)
         .collect();
     entries.sort_by(|a, b| a.date.cmp(&b.date).then(a.id.cmp(&b.id)));
     if entries.is_empty() {

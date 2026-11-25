@@ -1,10 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
+import { save } from "@tauri-apps/plugin-dialog";
 import { api, type Client, type TaxView, type TrialBalanceData } from "./api";
 import { buildTrialBalance, type Report } from "./tbLayout";
-import { fiscalRange, monthRange, parseYmd, periodLabel } from "./util";
+import { fiscalRange, monthRange, monthsInRange, parseYmd, periodLabel, ymd } from "./util";
 
 const num = (n: number) => n.toLocaleString("ja-JP");
+const csvCell = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
 
+/** 月末の日付(YYYY-MM から) */
+const monthEnd = (ym: string) => {
+  const [y, m] = ym.split("-").map(Number);
+  return ymd(new Date(y, m, 0));
+};
+
+/** 残高試算表。貸借対照表・損益計算書をタブで切り替え、月のチップで期間を選び、補助科目を開閉できる */
 export default function TrialBalance({ client, version }: { client: Client; version: number }) {
   const fy = fiscalRange(client.fiscal_end_month);
   // 既定は当期の1年間(会計期間が設定されていればその期間)
@@ -14,6 +23,11 @@ export default function TrialBalance({ client, version }: { client: Client; vers
   const [report, setReport] = useState<Report>("貸借対照表");
   const [data, setData] = useState<TrialBalanceData | null>(null);
   const [taxView, setTaxView] = useState<TaxView>("settings");
+  const [showSubs, setShowSubs] = useState(true);
+  // 閉じている科目(補助科目を隠す)
+  const [collapsed, setCollapsed] = useState<Set<number>>(new Set());
+  // 月のチップ: 1回目のクリックで開始月、2回目で終了月
+  const [anchor, setAnchor] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -30,31 +44,113 @@ export default function TrialBalance({ client, version }: { client: Client; vers
   }, [client.id, client.fiscal_end_month, from, to, version, taxView]);
 
   const rows = useMemo(() => (data ? buildTrialBalance(report, data) : []), [data, report]);
+  const subParents = useMemo(
+    () => rows.filter((r) => r.hasSubs && r.accountId !== undefined).map((r) => r.accountId as number),
+    [rows],
+  );
+  const visible = rows.filter((r) => {
+    if (r.kind !== "sub") return true;
+    if (!showSubs) return false;
+    return r.parent === undefined || !collapsed.has(r.parent);
+  });
+
+  // 月のチップ
+  const months = useMemo(() => monthsInRange(initial.from, initial.to), [initial.from, initial.to]);
+  const fromM = from.slice(0, 7);
+  const toM = to.slice(0, 7);
+  const setRange = (a: string, b: string) => {
+    setFrom(a + "-01");
+    setTo(monthEnd(b));
+  };
+  const pickMonth = (m: string) => {
+    if (anchor === null) {
+      setAnchor(m);
+      setRange(m, m);
+    } else {
+      setRange(m >= anchor ? anchor : m, m >= anchor ? m : anchor);
+      setAnchor(null);
+    }
+  };
+
+  const toggleOne = (id: number) =>
+    setCollapsed((c) => {
+      const n = new Set(c);
+      if (n.has(id)) n.delete(id);
+      else n.add(id);
+      return n;
+    });
+
+  const exportCsv = async () => {
+    const path = await save({
+      defaultPath: `${client.name}_${report}_${from}_${to}.csv`,
+      filters: [{ name: "CSV", extensions: ["csv"] }],
+    });
+    if (!path) return;
+    const lines = [["科目", "前期残高", "借方金額", "貸方金額", "期間残高", "構成比"].join(",")];
+    for (const r of visible) {
+      if (r.kind === "heading") continue;
+      const label = r.kind === "sub" ? "　" + r.label : r.label;
+      lines.push([csvCell(label), r.pre, r.dr, r.cr, r.bal, r.ratio === null ? "" : `${r.ratio.toFixed(1)}%`].join(","));
+    }
+    try {
+      await api.saveTextFile(path, lines.join("\r\n") + "\r\n");
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   return (
     <div>
       <div className="no-print">
-        <div className="row" style={{ alignItems: "center", marginBottom: 8 }}>
-          <button className={report === "貸借対照表" ? "toggle on" : "toggle"} onClick={() => setReport("貸借対照表")}>貸借対照表</button>
-          <button className={report === "損益計算書" ? "toggle on" : "toggle"} onClick={() => setReport("損益計算書")}>損益計算書</button>
-          <span style={{ flex: 1 }} />
-          <button onClick={() => window.print()}>印刷 / PDF保存</button>
+        <div className="mf-tabs">
+          {(["貸借対照表", "損益計算書"] as Report[]).map((r) => (
+            <button key={r} className={report === r ? "on" : ""} onClick={() => setReport(r)}>{r}</button>
+          ))}
         </div>
-        <div className="row" style={{ alignItems: "center", marginBottom: 12 }}>
-          <span>期間</span>
-          <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
-          <span>〜</span>
-          <input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
-          <button onClick={() => { setFrom(initial.from); setTo(initial.to); }}>当期全体</button>
-          <button onClick={() => { setFrom(fy.from); setTo(monthRange().to); }}>期首〜当月末</button>
-          <button onClick={() => { const m = monthRange(); setFrom(m.from); setTo(m.to); }}>当月</button>
-          <span style={{ marginLeft: 12 }}>消費税</span>
-          <select value={taxView} onChange={(e) => setTaxView(e.target.value as TaxView)}>
-            <option value="settings">設定どおり</option>
-            <option value="inclusive">税込で表示</option>
-            <option value="exclusive">税抜で表示</option>
-          </select>
+
+        <div className="mf-card">
+          <div className="row" style={{ alignItems: "center", flexWrap: "wrap" }}>
+            <b>選択期間</b>
+            <span>{periodLabel(from, to)}</span>
+            <div className="mf-chips" title="1回目のクリックで開始月、2回目で終了月を選びます">
+              {months.map((m) => (
+                <button key={m} className={m >= fromM && m <= toM ? "in" : ""} onClick={() => pickMonth(m)}>
+                  {Number(m.slice(5))}
+                </button>
+              ))}
+            </div>
+            <button onClick={() => { setFrom(initial.from); setTo(initial.to); setAnchor(null); }}>当期全体</button>
+            <button onClick={() => { setFrom(fy.from); setTo(monthRange().to); setAnchor(null); }}>期首〜当月末</button>
+          </div>
+          <div className="row" style={{ alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+            <span>日付で指定</span>
+            <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+            <span>〜</span>
+            <input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+            <label className="mf-check">
+              <input type="checkbox" checked={showSubs} onChange={(e) => setShowSubs(e.target.checked)} />
+              補助科目を表示
+            </label>
+            <b style={{ marginLeft: 10 }}>消費税</b>
+            {([["settings", "設定どおり"], ["exclusive", "税抜"], ["inclusive", "税込"]] as [TaxView, string][]).map(([v, l]) => (
+              <label key={v} className="mf-check">
+                <input type="radio" name="tb-tax" checked={taxView === v} onChange={() => setTaxView(v)} />
+                {l}
+              </label>
+            ))}
+            <span style={{ flex: 1 }} />
+            <button onClick={exportCsv}>CSV出力</button>
+            <button onClick={() => window.print()}>印刷 / PDF保存</button>
+          </div>
         </div>
+
+        {showSubs && subParents.length > 0 && (
+          <div className="mf-links">
+            <a onClick={() => setCollapsed(new Set())}>補助科目をすべて開く</a>
+            <span> / </span>
+            <a onClick={() => setCollapsed(new Set(subParents))}>補助科目をすべて閉じる</a>
+          </div>
+        )}
         {error && <div className="error">{error}</div>}
       </div>
 
@@ -78,9 +174,16 @@ export default function TrialBalance({ client, version }: { client: Client; vers
             </tr>
           </thead>
           <tbody>
-            {rows.map((r, i) => (
+            {visible.map((r, i) => (
               <tr key={i} className={"tb-" + r.kind}>
-                <td className="tb-label" style={{ paddingLeft: 6 + r.depth * 16 + (r.kind === "account" ? 8 : r.kind === "sub" ? 26 : 0) }}>{r.label}</td>
+                <td className="tb-label" style={{ paddingLeft: 6 + r.depth * 16 + (r.kind === "account" ? 8 : r.kind === "sub" ? 26 : 0) }}>
+                  {r.kind === "account" && showSubs && r.hasSubs && r.accountId !== undefined ? (
+                    <span className="tb-chev" onClick={() => toggleOne(r.accountId as number)} title="補助科目を開閉">
+                      {collapsed.has(r.accountId) ? "▶" : "▼"}
+                    </span>
+                  ) : null}
+                  {r.label}
+                </td>
                 {r.kind === "heading" ? (
                   <td colSpan={5} />
                 ) : (
@@ -94,7 +197,7 @@ export default function TrialBalance({ client, version }: { client: Client; vers
                 )}
               </tr>
             ))}
-            {rows.length === 0 && (
+            {visible.length === 0 && (
               <tr><td colSpan={6} className="empty">この期間の仕訳はありません</td></tr>
             )}
           </tbody>

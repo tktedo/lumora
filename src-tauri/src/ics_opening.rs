@@ -28,7 +28,7 @@ pub struct OpeningPreview {
     pub existing: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct OpeningImportResult {
     pub lines: usize,
     pub total: i64,
@@ -213,7 +213,7 @@ fn prev_day(date: &str) -> Option<String> {
     Some(format!("{py:04}-{pm:02}-{last:02}"))
 }
 
-fn opening_date(client: &Client) -> Result<String, String> {
+pub(crate) fn opening_date(client: &Client) -> Result<String, String> {
     if client.period_from.is_empty() {
         return Err("会計期間が未設定です。「概要」タブで会計期間(期首日)を設定してください".into());
     }
@@ -304,4 +304,67 @@ pub fn import(db: &Db, client: &Client, text: &str, use_previous: bool, replace:
     let id = db.add_entry(&entry, SOURCE, None, false, None, Some("ICSの試算表から取り込んだ開始残高"))?;
     db.confirm_entries(&[id]).map_err(|e| e.to_string())?;
     Ok(OpeningImportResult { lines: built.lines.len(), total, replaced: existing })
+}
+
+/// 画面(開始残高の入力)から渡される1行
+#[derive(Deserialize)]
+pub struct OpeningInput {
+    pub account_id: i64,
+    pub sub_id: Option<i64>,
+    /// "debit" / "credit"
+    pub side: String,
+    pub amount: i64,
+}
+
+/// 画面で入力した開始残高を保存する。すでにある開始残高は置き換える(1会計期間に1本)。
+/// 金額0の行は無視する。借方合計と貸方合計が一致しなければ保存しない(元の開始残高は残る)。
+pub fn save(db: &Db, client: &Client, inputs: &[OpeningInput]) -> Result<OpeningImportResult, String> {
+    let date = opening_date(client)?;
+    let lines: Vec<NewLine> = inputs
+        .iter()
+        .filter(|l| l.amount != 0)
+        .map(|l| {
+            if l.side != "debit" && l.side != "credit" {
+                return Err("貸借の区分が不正です".to_string());
+            }
+            if l.amount < 0 {
+                return Err("金額は1円以上で指定してください".to_string());
+            }
+            Ok(NewLine {
+                side: l.side.clone(),
+                account_id: l.account_id,
+                sub_id: l.sub_id,
+                amount: l.amount,
+                tax_code: "out_of_scope".into(),
+                tax_rate: 0,
+                tax_amount: None,
+                invoice_status: None,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    if lines.is_empty() {
+        return Err("残高のある科目がありません".into());
+    }
+    let total: i64 = lines.iter().filter(|l| l.side == "debit").map(|l| l.amount).sum();
+    let credit: i64 = lines.iter().filter(|l| l.side == "credit").map(|l| l.amount).sum();
+    if total != credit {
+        return Err(format!("借方合計({total})と貸方合計({credit})が一致していません"));
+    }
+    let existing = db.has_opening().map_err(|e| e.to_string())?;
+    let count = lines.len();
+    let entry = NewEntry { date, description: "開始残高".into(), lines };
+    // 先に検証だけ通す(失敗したときに、元の開始残高を消さないため)
+    db.validate_entry(&entry)?;
+    if existing {
+        db.conn
+            .execute(
+                "DELETE FROM entry_lines WHERE entry_id IN (SELECT id FROM entries WHERE source = ?1)",
+                params![SOURCE],
+            )
+            .map_err(|e| e.to_string())?;
+        db.conn.execute("DELETE FROM entries WHERE source = ?1", params![SOURCE]).map_err(|e| e.to_string())?;
+    }
+    let id = db.add_entry(&entry, SOURCE, None, false, None, Some("画面から入力した開始残高"))?;
+    db.confirm_entries(&[id]).map_err(|e| e.to_string())?;
+    Ok(OpeningImportResult { lines: count, total, replaced: existing })
 }

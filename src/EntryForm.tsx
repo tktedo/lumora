@@ -16,6 +16,7 @@ import {
   fiscalYearOf,
   isPurchaseKind,
   isTaxable,
+  sideLabel,
   taxCodesForSide,
   taxIncluded,
   yen,
@@ -42,6 +43,9 @@ type Props = {
   preset?: Preset | null;
   /** ひな形からの入力が終わった(保存した・やめた) */
   onDonePreset?: () => void;
+  /** 下に「最近の仕訳」を出すための仕訳一覧と、編集を開く操作 */
+  recent?: Entry[];
+  onEditEntry?: (e: Entry) => void;
 };
 
 type LineDraft = {
@@ -92,13 +96,15 @@ function dedupeTax(lines: LineDraft[]): LineDraft[] {
   return lines;
 }
 
-export default function EntryForm({ client, accounts, subs, taxSettings, editing, onSaved, onDoneEditing, preset, onDonePreset }: Props) {
+export default function EntryForm({ client, accounts, subs, taxSettings, editing, onSaved, onDoneEditing, preset, onDonePreset, recent, onEditEntry }: Props) {
   const clientId = client.id;
   const [date, setDate] = useState(ymd(new Date()));
   const [description, setDescription] = useState("");
   const [lines, setLines] = useState<LineDraft[]>([blankLine("debit"), blankLine("credit")]);
   const [error, setError] = useState("");
   const [closing, setClosing] = useState(false);
+  // 登録したあとも、入力内容(日付・摘要・借方貸方)を残す
+  const [keep, setKeep] = useState(false);
   const [addingSubFor, setAddingSubFor] = useState<number | null>(null);
   const [newSub, setNewSub] = useState("");
 
@@ -173,6 +179,24 @@ export default function EntryForm({ client, accounts, subs, taxSettings, editing
     );
   };
 
+  /** 借方と貸方を入れ替える(税区分は、科目の既定値を、新しい側に合わせて付け直す) */
+  const swapSides = () =>
+    setLines((ls) =>
+      ls.map((l) => {
+        const side: Side = l.side === "debit" ? "credit" : "debit";
+        const acc = accounts.find((a) => String(a.id) === l.account);
+        const code = acc ? codeForSide(acc.default_tax_code, side) : "out_of_scope";
+        return {
+          ...l,
+          side,
+          taxCode: code,
+          taxRate: isTaxable(code) ? acc?.default_tax_rate || 10 : 0,
+          taxAmount: "",
+          invoice: "" as "" | InvoiceStatus,
+        };
+      }),
+    );
+
   const addLine = (side: Side) => setLines((ls) => [...ls, blankLine(side)]);
   const removeLine = (line: LineDraft) => {
     const sameSide = lines.filter((l) => l.side === line.side).length;
@@ -233,8 +257,10 @@ export default function EntryForm({ client, accounts, subs, taxSettings, editing
         onDoneEditing();
       } else {
         await api.addEntry(clientId, entry, closing);
-        setDescription("");
-        setLines([blankLine("debit"), blankLine("credit")]);
+        if (!keep) {
+          setDescription("");
+          setLines([blankLine("debit"), blankLine("credit")]);
+        }
         if (preset) onDonePreset?.();
       }
       await onSaved();
@@ -378,6 +404,9 @@ export default function EntryForm({ client, accounts, subs, taxSettings, editing
         </div>
       )}
 
+      <div style={{ textAlign: "right", marginBottom: 4 }}>
+        <button onClick={swapSides} title="借方と貸方を入れ替えます">⇄ 借方と貸方を入れ替え</button>
+      </div>
       <div className="rv-grid">
         {(["debit", "credit"] as Side[]).map((side) => (
           <div key={side} className={"rv-col " + (side === "debit" ? "d" : "c")}>
@@ -395,12 +424,42 @@ export default function EntryForm({ client, accounts, subs, taxSettings, editing
         {diff === 0 ? `✓ 貸借一致(${yen(dr)}円)` : `差額 ${yen(Math.abs(diff))}円(${diff > 0 ? "貸方が不足" : "借方が不足"})`}
       </div>
 
-      <div className="row" style={{ marginTop: 6 }}>
+      <div className="row" style={{ marginTop: 6, alignItems: "center" }}>
         <button className="primary" onClick={save}>{editing ? "修正を保存" : "登録"}</button>
+        {!editing && (
+          <label className="mf-check" style={{ marginTop: 14 }}>
+            <input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} />
+            登録後も入力内容を残す
+          </label>
+        )}
         {editing && <button style={{ marginTop: 14 }} onClick={onDoneEditing}>修正をやめる</button>}
         {!editing && preset && <button style={{ marginTop: 14 }} onClick={() => onDonePreset?.()}>やめる</button>}
       </div>
       {error && <div className="error">{error}</div>}
+
+      {!editing && !preset && recent && recent.length > 0 && (
+        <div style={{ marginTop: 22 }}>
+          <h3 style={{ margin: "0 0 6px" }}>最近の仕訳</h3>
+          <table>
+            <thead>
+              <tr><th>取引日</th><th>摘要</th><th>借方</th><th>貸方</th><th className="num">金額</th><th>状態</th><th /></tr>
+            </thead>
+            <tbody>
+              {[...recent].sort((a, b) => b.id - a.id).slice(0, 10).map((e) => (
+                <tr key={e.id} className={e.confirmed ? "confirmed" : ""}>
+                  <td>{e.date}</td>
+                  <td>{e.description}</td>
+                  <td>{e.lines.filter((l) => l.side === "debit").map((l) => sideLabel(l.account, l.sub)).join("、")}</td>
+                  <td>{e.lines.filter((l) => l.side === "credit").map((l) => sideLabel(l.account, l.sub)).join("、")}</td>
+                  <td className="num">{yen(e.amount)}</td>
+                  <td>{e.confirmed ? <span className="badge st-done">確定</span> : <span className="badge">未確定</span>}</td>
+                  <td>{!e.confirmed && onEditEntry && <button onClick={() => onEditEntry(e)}>編集</button>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

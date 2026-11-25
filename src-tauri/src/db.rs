@@ -461,12 +461,18 @@ pub fn effective_setting(settings: &[TaxSetting], fiscal_year: i64) -> TaxSettin
 /// 課税仕入れの消費税のうち、仕入税額控除の対象とできる額。
 /// 原則課税の課税事業者がインボイス未登録の相手先から仕入れた場合は経過措置の割合を掛ける
 /// (少額特例を適用する1万円未満の取引は全額)。それ以外は全額とする。
-fn split_deductible(setting: &TaxSetting, date: &str, amount: i64, tax: i64, invoice: Option<&str>) -> i64 {
+fn split_deductible(setting: &TaxSetting, date: &str, amount: i64, tax: i64, rate: i64, invoice: Option<&str>) -> i64 {
     if setting.status == "taxable" && setting.calc == "standard" && invoice == Some("unregistered") {
         if setting.small_amount_rule && amount < 10_000 {
             return tax;
         }
-        return tax * transitional_pct(date) / 100;
+        let pct = transitional_pct(date);
+        // 税額が自動計算(税込金額から計算)のときは、切り捨ての前の正確な消費税額に割合を掛けてから切り捨てる
+        // (MFと同じ。先に切り捨てた税額に掛けると、1円ずれることがある)。手で指定した税額には、そのまま掛ける
+        if rate > 0 && tax == tax_included(amount, rate) {
+            return amount * rate * pct / ((100 + rate) * 100);
+        }
+        return tax * pct / 100;
     }
     tax
 }
@@ -885,7 +891,7 @@ impl Db {
     }
 
     /// 仕訳の内容を検証し、正規化した明細行(税率・税額を確定したもの)を返す
-    fn validate_entry(&self, e: &NewEntry) -> Result<Vec<NewLine>, String> {
+    pub(crate) fn validate_entry(&self, e: &NewEntry) -> Result<Vec<NewLine>, String> {
         let s = |e: rusqlite::Error| e.to_string();
         if e.date.trim().is_empty() {
             return Err("日付を入力してください".into());
@@ -1208,14 +1214,14 @@ impl Db {
             )?;
             return Ok(());
         }
-        type Row = (String, String, i64, Option<i64>, i64, String, i64, Option<String>);
+        type Row = (String, String, i64, Option<i64>, i64, String, i64, i64, Option<String>);
         let rows: Vec<Row> = {
             let mut stmt = self.conn.prepare(
-                "SELECT e.date, l.side, l.account_id, l.sub_id, l.amount, l.tax_code, l.tax_amount, l.invoice_status
+                "SELECT e.date, l.side, l.account_id, l.sub_id, l.amount, l.tax_code, l.tax_amount, l.tax_rate, l.invoice_status
                  FROM entry_lines l JOIN entries e ON e.id = l.entry_id",
             )?;
             let it = stmt.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
             })?;
             it.collect::<rusqlite::Result<_>>()?
         };
@@ -1223,7 +1229,7 @@ impl Db {
         let tx = self.conn.unchecked_transaction()?;
         {
             let mut ins = tx.prepare("INSERT INTO temp.lines (aid, sid, date, dr, cr) VALUES (?1, ?2, ?3, ?4, ?5)")?;
-            for (date, side, aid, sid, amount, code, tax, invoice) in rows {
+            for (date, side, aid, sid, amount, code, tax, rate, invoice) in rows {
                 let debit = side == "debit";
                 let put = |ins: &mut rusqlite::Statement, a: i64, sub: Option<i64>, v: i64| {
                     if debit {
@@ -1246,7 +1252,7 @@ impl Db {
                 }
                 // 控除できる消費税額(売上側・返還等は全額)
                 let deductible = if is_purchase_kind(&code) {
-                    split_deductible(&setting, &date, amount, tax, invoice.as_deref())
+                    split_deductible(&setting, &date, amount, tax, rate, invoice.as_deref())
                 } else {
                     tax
                 };
@@ -1520,6 +1526,34 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 経過措置の控除額は、MFと同じく、切り捨ての前の正確な消費税額に割合を掛けてから切り捨てる
+    #[test]
+    fn transitional_deduction_matches_mf_rounding() {
+        let setting = TaxSetting {
+            fiscal_year: 2027,
+            status: "taxable".into(),
+            method: "exclusive".into(),
+            calc: "standard".into(),
+            simplified_category: 0,
+            invoice_registered: true,
+            registration_number: String::new(),
+            small_amount_rule: false,
+        };
+        let d = |date: &str, amount: i64, tax: i64, invoice: Option<&str>| split_deductible(&setting, date, amount, tax, 10, invoice);
+        // 家賃26万円(80%控除): 全体の消費税23,636円。MFの控除額は18,909円(先に切り捨てて×80%だと18,908円)
+        assert_eq!(d("2026-08-01", 260_000, 23_636, Some("unregistered")), 18_909);
+        // 70%控除(2026/10/1以降)
+        assert_eq!(d("2026-10-31", 260_000, 23_636, Some("unregistered")), 16_545);
+        assert_eq!(d("2026-10-31", 63_008, 5_728, Some("unregistered")), 4_009);
+        // 端数が出ない金額は、これまでと同じ
+        assert_eq!(d("2026-06-30", 53_415, 4_855, Some("unregistered")), 3_884);
+        // 適格(登録済み・不明)は全額
+        assert_eq!(d("2026-08-01", 260_000, 23_636, Some("registered")), 23_636);
+        assert_eq!(d("2026-08-01", 260_000, 23_636, None), 23_636);
+        // 手で税額を指定した行(自動計算の税額と違う)は、指定した税額に割合を掛ける
+        assert_eq!(d("2026-08-01", 260_000, 20_000, Some("unregistered")), 16_000);
+    }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("kaikei-test-{}-{}.sqlite3", name, std::process::id()));

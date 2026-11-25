@@ -521,3 +521,47 @@ fn closing_entry_is_exported_as_kessyu() {
     assert!(rows[0].starts_with("R9.2.27,0,"), "{}", rows[0]);
     assert!(rows[1].starts_with("R9.2.28,1,"), "{}", rows[1]);
 }
+
+/// 画面から入力した開始残高を保存する(置き換え・貸借一致の検証)
+#[test]
+fn save_opening_replaces_and_requires_balance() {
+    use super::opening::{save, OpeningInput};
+    let db = temp_db("save_opening");
+    let acc = |n: &str| db.account_by_name(n).unwrap().unwrap().id;
+    let line = |account_id: i64, side: &str, amount: i64| OpeningInput {
+        account_id,
+        sub_id: None,
+        side: side.into(),
+        amount,
+    };
+    let mut client = test_client();
+    // 会計期間が未設定なら保存できない
+    assert!(save(&db, &client, &[line(acc("現金"), "debit", 100), line(acc("資本金"), "credit", 100)]).is_err());
+    client.period_from = "2026-06-01".into();
+    client.period_to = "2027-05-31".into();
+
+    // 貸借が一致しなければ保存しない
+    let err = save(&db, &client, &[line(acc("現金"), "debit", 100), line(acc("資本金"), "credit", 90)]).unwrap_err();
+    assert!(err.contains("一致"), "{err}");
+    assert!(!db.has_opening().unwrap());
+
+    // 金額0の行は無視される
+    let r = save(&db, &client, &[line(acc("現金"), "debit", 100), line(acc("資本金"), "credit", 100), line(acc("売掛金"), "debit", 0)]).unwrap();
+    assert_eq!((r.lines, r.total, r.replaced), (2, 100, false));
+    let opening = |db: &Db| db.entries().unwrap().into_iter().filter(|e| e.source == "ics_opening").collect::<Vec<_>>();
+    let list = opening(&db);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].date, "2026-05-31", "期首日の前日");
+    assert!(list[0].confirmed);
+
+    // もう一度保存すると置き換わる(1本のまま)
+    let r = save(&db, &client, &[line(acc("普通預金"), "debit", 500), line(acc("資本金"), "credit", 500)]).unwrap();
+    assert!(r.replaced);
+    let list = opening(&db);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].amount, 500);
+
+    // 失敗した保存では、元の開始残高が残る
+    assert!(save(&db, &client, &[line(acc("現金"), "debit", 1)]).is_err());
+    assert_eq!(opening(&db)[0].amount, 500);
+}

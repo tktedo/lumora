@@ -1,6 +1,8 @@
 mod db;
 mod ics;
 mod mf;
+mod mf_journal;
+mod mf_opening;
 mod processor;
 mod registry;
 mod statements;
@@ -420,6 +422,59 @@ async fn ics_opening_preview(
 }
 
 /// 開始残高を取り込む(会計期間の開始日の前日付けの1本の仕訳。確定済み・ICSへは出力しない)
+/// MFの仕訳(仕訳帳のエクスポートCSV)を取り込む前に、内容(件数・作る科目など)を確認する
+#[tauri::command]
+async fn mf_journal_preview(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+) -> Result<mf_journal::Preview, String> {
+    mf_journal::preview_file(&state.open_db(client_id)?, &path)
+}
+
+/// MFの仕訳(仕訳帳のエクスポートCSV)を取り込む(確定済み。前回の取込分は置き換える)
+#[tauri::command]
+async fn import_mf_journal(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+) -> Result<mf_journal::ImportResult, String> {
+    mf_journal::import_file(&state.open_db(client_id)?, &path)
+}
+
+/// MFの開始残高CSVを取り込む前に、内容(作る科目・補助科目の数、貸借の合計)を確認する
+#[tauri::command]
+async fn mf_opening_preview(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+) -> Result<mf_opening::Preview, String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    mf_opening::preview_file(&state.open_db(client_id)?, &client, &path)
+}
+
+/// MFの開始残高CSVを取り込む(Lumoraにない科目・補助科目を作り、開始残高を置き換える)
+#[tauri::command]
+async fn import_mf_opening(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+) -> Result<ics::opening::OpeningImportResult, String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    mf_opening::import_file(&state.open_db(client_id)?, &client, &path)
+}
+
+/// 画面で入力した開始残高(前期繰越)を保存する(すでにある開始残高は置き換える)
+#[tauri::command]
+async fn save_opening(
+    state: State<'_, AppState>,
+    client_id: i64,
+    lines: Vec<ics::opening::OpeningInput>,
+) -> Result<ics::opening::OpeningImportResult, String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    ics::opening::save(&state.open_db(client_id)?, &client, &lines)
+}
+
 #[tauri::command]
 async fn import_ics_opening(
     state: State<'_, AppState>,
@@ -458,6 +513,14 @@ async fn export_mf(
     let (bytes, result) = mf::build_export(&state.open_db(client_id)?, &from, &to)?;
     std::fs::write(&path, bytes).map_err(|e| format!("ファイルを書き込めません: {e}"))?;
     Ok(result)
+}
+
+/// 画面の表(試算表など)をCSVとして保存する(Excelで開けるよう、UTF-8のBOM付きで書き出す)
+#[tauri::command]
+async fn save_text_file(path: String, content: String) -> Result<(), String> {
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(content.as_bytes());
+    std::fs::write(&path, bytes).map_err(|e| format!("ファイルを書き込めません: {e}"))
 }
 
 /// 確定済みの仕訳をICSの仕訳インポートCSV(db仕訳形式・Shift-JIS)として書き出す
@@ -687,12 +750,18 @@ pub fn run() {
             import_entries_file,
             export_ics,
             export_mf,
+            save_text_file,
             financial_statements,
             ics_journal_preview,
             add_ics_accounts,
             import_ics_journal,
             ics_opening_preview,
             import_ics_opening,
+            save_opening,
+            mf_journal_preview,
+            import_mf_journal,
+            mf_opening_preview,
+            import_mf_opening,
             trial_balance,
             get_tax_settings,
             save_tax_setting,
