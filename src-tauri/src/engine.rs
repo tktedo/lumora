@@ -89,8 +89,8 @@ pub fn history_digest(entries: &[Entry], max_keys: usize) -> String {
     }
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for e in entries {
-        // 開始残高・ICS取込は、取引先の癖を表さないので、除く
-        if e.source == "ics_opening" || e.source == "ics" {
+        // 開始残高は、取引先の癖を表さないので、除く(ICS・MFから取り込んだ過去の仕訳は、使う)
+        if e.source == "ics_opening" {
             continue;
         }
         let g = groups.entry(vendor_key(&e.description)).or_default();
@@ -134,7 +134,7 @@ pub fn counterparty_digest(entries: &[Entry], max_keys: usize) -> String {
     }
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for e in entries {
-        if e.source == "ics_opening" || e.source == "ics" {
+        if e.source == "ics_opening" {
             continue;
         }
         for l in &e.lines {
@@ -866,6 +866,9 @@ mod tests {
         }
         let e = NewEntry::simple("2026-09-30", "電気料金", (acc("水道光熱費"), None), (acc("未払金"), None), 500, "taxable_purchase", 8, None, None);
         db.add_entry(&e, "manual", None, false, None, None).unwrap();
+        // ICSから取り込んだ過去の仕訳も、標準に入る
+        let ics = NewEntry::simple("2026-09-15", "ガス料金", (acc("水道光熱費"), None), (acc("未払金"), None), 800, "taxable_purchase", 10, None, None);
+        db.add_entry(&ics, "ics", None, false, None, None).unwrap();
         let o = NewEntry::simple("2026-05-31", "開始残高", (acc("現金"), None), (acc("資本金"), None), 10, "out_of_scope", 0, None, None);
         db.add_entry(&o, "ics_opening", None, false, None, None).unwrap();
         let text = history_digest(&db.entries().unwrap(), 10);
@@ -874,6 +877,7 @@ mod tests {
         assert!(text.contains("売上高[課売10]×2"), "{text}");
         assert!(text.contains("・電気料金(1件)") && text.contains("水道光熱費[課仕軽8]×1"), "{text}");
         assert!(!text.contains("開始残高"), "開始残高は除く");
+        assert!(text.contains("・ガス料金(1件)"), "ICS取込の仕訳も含める: {text}");
         // 件数の多い取引先が先
         assert!(text.find("楽天トラベル").unwrap() < text.find("電気料金").unwrap());
         // 取引先の上限
