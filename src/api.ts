@@ -1,0 +1,280 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type ClientKind = "法人" | "個人";
+
+export type Client = {
+  id: number;
+  name: string;
+  kind: ClientKind;
+  fiscal_end_month: number;
+  evidence_dir: string;
+  /** 仕訳を入力できる期間(会計期間)。空なら制限なし */
+  period_from: string;
+  period_to: string;
+};
+export type NewClient = Omit<Client, "id">;
+
+/** 消費税の税区分 */
+export type TaxCode =
+  | "taxable_sale"
+  | "taxable_purchase"
+  | "sale_return"
+  | "purchase_return"
+  | "nontax_sale"
+  | "nontax_purchase"
+  | "out_of_scope";
+export type InvoiceStatus = "registered" | "unregistered";
+
+/** 顧問先の消費税の取扱い(事業年度ごと。設定のない年度は直前の設定を引き継ぐ) */
+export type TaxSetting = {
+  /** 事業年度の終了日の属する年 */
+  fiscal_year: number;
+  status: "exempt" | "taxable";
+  method: "inclusive" | "exclusive";
+  calc: "none" | "standard" | "simplified" | "special20" | "special30";
+  simplified_category: number;
+  invoice_registered: boolean;
+  registration_number: string;
+  small_amount_rule: boolean;
+};
+export type TaxView = "settings" | "inclusive" | "exclusive";
+
+export type Account = {
+  id: number;
+  name: string;
+  report: "貸借対照表" | "損益計算書";
+  category: string;
+  statement_item: string;
+  tax_class: string;
+  /** 税区分の既定値(freeeの税区分から換算) */
+  default_tax_code: TaxCode;
+  default_tax_rate: number;
+};
+export type SubAccount = { id: number; account_id: number; name: string; /** ICSの枝番 */ ics_branch: number | null };
+
+export type Side = "debit" | "credit";
+
+/** 仕訳の1行(借方または貸方の1科目)。消費税は行ごとに持つ */
+export type EntryLine = {
+  id: number;
+  side: Side;
+  account_id: number;
+  account: string;
+  sub_id: number | null;
+  sub: string | null;
+  /** 税込金額 */
+  amount: number;
+  tax_code: TaxCode;
+  tax_rate: number;
+  tax_amount: number;
+  invoice_status: InvoiceStatus | null;
+};
+
+/** 仕訳(複合仕訳に対応: 借方・貸方それぞれ1行以上、借方合計=貸方合計) */
+export type Entry = {
+  id: number;
+  date: string;
+  description: string;
+  /** 借方合計 */
+  amount: number;
+  /** manual=手入力 / evidence=証憑から / ics=ICSから取込(ICSへは出力しない) */
+  source: "manual" | "evidence" | "ics" | "ics_opening";
+  evidence_id: number | null;
+  needs_review: boolean;
+  confidence: number | null;
+  note: string | null;
+  /** 確定済み(修正・削除不可。ICSへの出力対象) */
+  confirmed: boolean;
+  /** 決算整理仕訳(ICSへは決修として出力) */
+  closing: boolean;
+  lines: EntryLine[];
+};
+export type NewLine = {
+  side: Side;
+  account_id: number;
+  sub_id: number | null;
+  amount: number;
+  tax_code: TaxCode;
+  tax_rate: number;
+  /** 省略すると税込金額と税率から計算 */
+  tax_amount?: number | null;
+  invoice_status?: InvoiceStatus | null;
+};
+export type NewEntry = {
+  date: string;
+  description: string;
+  lines: NewLine[];
+};
+
+export type Evidence = {
+  id: number;
+  path: string;
+  file_name: string;
+  status: "pending" | "processing" | "done" | "error" | "duplicate";
+  error: string | null;
+  entry_id: number | null;
+  created_at: string;
+  processed_at: string | null;
+};
+
+export type EvidenceCounts = { pending: number; error: number; done: number; duplicate: number };
+export type PeriodTotals = { revenue: number; expense: number };
+export type MonthRow = { month: string; revenue: number; expense: number };
+/** 残高試算表の元データ(勘定科目×補助科目)。sub_id が null は補助科目なしの取引 */
+export type TbRow = {
+  account_id: number;
+  name: string;
+  report: "貸借対照表" | "損益計算書";
+  category: string;
+  sort_order: number;
+  sub_id: number | null;
+  sub_name: string | null;
+  pre_dr: number;
+  pre_cr: number;
+  dr: number;
+  cr: number;
+};
+export type TrialBalanceData = {
+  rows: TbRow[];
+  prior_profit: number;
+  ytd_pre_profit: number;
+  period_profit: number;
+  /** 集計に使った金額の基準 */
+  basis: "inclusive" | "exclusive";
+};
+export type ClientOverview = {
+  client: Client;
+  evidence: EvidenceCounts;
+  needs_review: number;
+  /** 未確定の仕訳(確認待ち)の件数 */
+  unconfirmed: number;
+  month: PeriodTotals;
+  error: string | null;
+};
+
+export type EvidenceFile = { file_name: string; mime: string; data: string };
+export type IcsAccount = { code: number; name: string };
+export type IcsInfo = {
+  company_code: string;
+  company_name: string;
+  accounts: IcsAccount[];
+  map: { account_id: number; ics_code: number }[];
+};
+export type AccountImportResult = { accounts: number; auto_mapped: number };
+export type BranchImportResult = { linked: number; created: number; skipped: string[] };
+export type ImportResult = { imported: number; skipped: number; errors: string[] };
+export type MissingAccount = { code: number; name: string; uses: number; template_id: number | null };
+export type JournalPreview = {
+  rows: number;
+  entries: number;
+  date_from: string;
+  date_to: string;
+  missing: MissingAccount[];
+  existing_ics: number;
+  parse_errors: string[];
+};
+export type JournalImportResult = { imported: number; replaced: number; errors: string[] };
+export type OpeningPreview = {
+  date: string;
+  lines: { account: string; sub: string | null; side: Side; amount: number }[];
+  debit_total: number;
+  credit_total: number;
+  missing: MissingAccount[];
+  existing: boolean;
+};
+export type OpeningImportResult = { lines: number; total: number; replaced: boolean };
+export type FsLine = {
+  label: string;
+  amount: number | null;
+  kind: "heading" | "item" | "subtotal" | "total";
+  level: number;
+};
+export type Statements = {
+  bs_left: FsLine[];
+  bs_right: FsLine[];
+  pl: FsLine[];
+  sga: FsLine[];
+  total_assets: number;
+  total_liab_equity: number;
+  net_profit: number;
+  basis: "inclusive" | "exclusive";
+  warnings: string[];
+};
+export type ExportResult = { entries: number; rows: number; warnings: string[] };
+export type ProcessorStatus = { has_api_key: boolean; model: string; last_error: string | null };
+
+export const api = {
+  listClients: () => invoke<Client[]>("list_clients"),
+  addClient: (client: NewClient) => invoke<Client>("add_client", { client }),
+  updateClient: (id: number, client: NewClient) => invoke<void>("update_client", { id, client }),
+
+  listAccounts: (clientId: number) => invoke<Account[]>("list_accounts", { clientId }),
+  listEntries: (clientId: number) => invoke<Entry[]>("list_entries", { clientId }),
+  listSubAccounts: (clientId: number) => invoke<SubAccount[]>("list_sub_accounts", { clientId }),
+  addSubAccount: (clientId: number, accountId: number, name: string) =>
+    invoke<number>("add_sub_account", { clientId, accountId, name }),
+  addEntry: (clientId: number, entry: NewEntry, closing?: boolean) =>
+    invoke<void>("add_entry", { clientId, entry, closing }),
+  updateEntry: (clientId: number, id: number, entry: NewEntry, closing?: boolean) =>
+    invoke<void>("update_entry", { clientId, id, entry, closing }),
+  deleteEntry: (clientId: number, id: number) => invoke<void>("delete_entry", { clientId, id }),
+  markReviewed: (clientId: number, id: number) => invoke<void>("mark_reviewed", { clientId, id }),
+  confirmEntries: (clientId: number, ids: number[]) => invoke<number>("confirm_entries", { clientId, ids }),
+  unconfirmEntry: (clientId: number, id: number) => invoke<void>("unconfirm_entry", { clientId, id }),
+  readEvidence: (clientId: number, evidenceId: number) =>
+    invoke<EvidenceFile>("read_evidence", { clientId, evidenceId }),
+
+  icsInfo: (clientId: number) => invoke<IcsInfo>("ics_info", { clientId }),
+  saveIcsMeta: (clientId: number, companyCode: string, companyName: string) =>
+    invoke<void>("save_ics_meta", { clientId, companyCode, companyName }),
+  setIcsMap: (clientId: number, accountId: number, icsCode: number | null) =>
+    invoke<void>("set_ics_map", { clientId, accountId, icsCode }),
+  setSubIcsBranch: (clientId: number, subId: number, branch: number | null) =>
+    invoke<void>("set_sub_ics_branch", { clientId, subId, branch }),
+  importIcsAccounts: (clientId: number, path: string) =>
+    invoke<AccountImportResult>("import_ics_accounts", { clientId, path }),
+  importIcsBranches: (clientId: number, path: string) =>
+    invoke<BranchImportResult>("import_ics_branches", { clientId, path }),
+  importEntriesFile: (clientId: number, path: string) =>
+    invoke<ImportResult>("import_entries_file", { clientId, path }),
+  icsJournalPreview: (clientId: number, path: string) =>
+    invoke<JournalPreview>("ics_journal_preview", { clientId, path }),
+  addIcsAccounts: (clientId: number, items: { code: number; name: string; template_id: number }[]) =>
+    invoke<number>("add_ics_accounts", { clientId, items }),
+  importIcsJournal: (clientId: number, path: string, replace: boolean) =>
+    invoke<JournalImportResult>("import_ics_journal", { clientId, path, replace }),
+  icsOpeningPreview: (clientId: number, path: string, usePrevious: boolean) =>
+    invoke<OpeningPreview>("ics_opening_preview", { clientId, path, usePrevious }),
+  importIcsOpening: (clientId: number, path: string, usePrevious: boolean, replace: boolean) =>
+    invoke<OpeningImportResult>("import_ics_opening", { clientId, path, usePrevious, replace }),
+  financialStatements: (clientId: number, from: string, to: string, taxView: TaxView) =>
+    invoke<Statements>("financial_statements", { clientId, from, to, taxView }),
+  exportIcs: (clientId: number, path: string, from: string, to: string) =>
+    invoke<ExportResult>("export_ics", { clientId, path, from, to }),
+  exportMf: (clientId: number, path: string, from: string, to: string) =>
+    invoke<ExportResult>("export_mf", { clientId, path, from, to }),
+
+  trialBalance: (clientId: number, fyStart: string, from: string, to: string, taxView: TaxView) =>
+    invoke<TrialBalanceData>("trial_balance", { clientId, fyStart, from, to, taxView }),
+  getTaxSettings: (clientId: number) => invoke<TaxSetting[]>("get_tax_settings", { clientId }),
+  saveTaxSetting: (clientId: number, setting: TaxSetting) =>
+    invoke<void>("save_tax_setting", { clientId, setting }),
+  deleteTaxSetting: (clientId: number, fiscalYear: number) =>
+    invoke<void>("delete_tax_setting", { clientId, fiscalYear }),
+  periodTotals: (clientId: number, from: string, to: string) =>
+    invoke<PeriodTotals>("period_totals", { clientId, from, to }),
+  monthlySummary: (clientId: number, from: string, to: string) =>
+    invoke<MonthRow[]>("monthly_summary", { clientId, from, to }),
+
+  listEvidences: (clientId: number) => invoke<Evidence[]>("list_evidences", { clientId }),
+  retryEvidence: (clientId: number, id: number) => invoke<void>("retry_evidence", { clientId, id }),
+  scanNow: () => invoke<void>("scan_now"),
+
+  dashboardOverview: (monthFrom: string, monthTo: string) =>
+    invoke<ClientOverview[]>("dashboard_overview", { monthFrom, monthTo }),
+  processorStatus: () => invoke<ProcessorStatus>("processor_status"),
+  saveApiKey: (key: string) => invoke<void>("save_api_key", { key }),
+  saveModel: (model: string) => invoke<void>("save_model", { model }),
+  askClaude: (clientId: number, question: string) =>
+    invoke<string>("ask_claude", { clientId, question }),
+};

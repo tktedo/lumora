@@ -1,0 +1,12 @@
+node_modules
+dist
+src-tauri/target
+src-tauri/gen
+
+# 顧問先の実データ(会計データ・試算表・PDFなど)は絶対にコミットしない
+docs/
+*.sqlite3
+*.sqlite3-*
+*.db
+.env
+.env.*

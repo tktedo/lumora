@@ -1,0 +1,713 @@
+mod db;
+mod ics;
+mod mf;
+mod processor;
+mod registry;
+mod statements;
+
+use db::{Account, Db, Entry, Evidence, EvidenceCounts, MonthRow, NewEntry, PeriodTotals, SubAccount, TaxSetting, TaxView, TrialBalance};
+use registry::{Client, NewClient, Registry};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+use tauri::{AppHandle, Manager, State};
+
+pub struct AppState {
+    pub data_dir: PathBuf,
+    pub registry: Mutex<Registry>,
+    pub cycle_lock: tokio::sync::Mutex<()>,
+    pub last_error: Mutex<Option<String>>,
+}
+
+impl AppState {
+    /// 顧問先ごとのDBファイル: <アプリデータ>/clients/<顧問先ID>/kaikei.sqlite3
+    pub fn client_db_path(&self, id: i64) -> PathBuf {
+        self.data_dir.join("clients").join(id.to_string()).join("kaikei.sqlite3")
+    }
+
+    /// 使用するモデル(設定画面で変更可。未設定なら既定値)
+    pub fn model(&self) -> String {
+        self.registry
+            .lock()
+            .unwrap()
+            .get_setting("model")
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| processor::DEFAULT_MODEL.to_string())
+    }
+
+    /// 顧問先の決算月(事業年度の判定に使う)
+    fn fiscal_end_month(&self, id: i64) -> Result<i64, String> {
+        Ok(self.registry.lock().unwrap().get(id)?.fiscal_end_month)
+    }
+
+    fn open_db(&self, id: i64) -> Result<Db, String> {
+        self.registry.lock().unwrap().get(id)?; // 存在しない顧問先IDを弾く
+        let path = self.client_db_path(id);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        Db::open(&path).map_err(|e| e.to_string())
+    }
+}
+
+fn ensure_dir(dir: &str) -> Result<(), String> {
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return Ok(()); // 空欄の検証は registry 側で行う
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("証憑フォルダを作成できません: {e}"))
+}
+
+// ---------- 顧問先 ----------
+
+#[tauri::command]
+async fn list_clients(state: State<'_, AppState>) -> Result<Vec<Client>, String> {
+    state.registry.lock().unwrap().list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_client(state: State<'_, AppState>, client: NewClient) -> Result<Client, String> {
+    ensure_dir(&client.evidence_dir)?;
+    let id = state.registry.lock().unwrap().add(&client)?;
+    state.open_db(id)?; // DBを初期化
+    state.registry.lock().unwrap().get(id)
+}
+
+#[tauri::command]
+async fn update_client(state: State<'_, AppState>, id: i64, client: NewClient) -> Result<(), String> {
+    ensure_dir(&client.evidence_dir)?;
+    state.registry.lock().unwrap().update(id, &client)
+}
+
+// ---------- 仕訳・集計(顧問先ごと) ----------
+
+#[tauri::command]
+async fn list_accounts(state: State<'_, AppState>, client_id: i64) -> Result<Vec<Account>, String> {
+    state.open_db(client_id)?.accounts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_entries(state: State<'_, AppState>, client_id: i64) -> Result<Vec<Entry>, String> {
+    state.open_db(client_id)?.entries().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_entry(
+    state: State<'_, AppState>,
+    client_id: i64,
+    entry: NewEntry,
+    closing: Option<bool>,
+) -> Result<(), String> {
+    if entry.date.trim().is_empty() {
+        return Err("日付を入力してください".into());
+    }
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    client.check_date(entry.date.trim())?;
+    let db = state.open_db(client_id)?;
+    let id = db.add_entry(&entry, "manual", None, false, None, None)?;
+    if closing.unwrap_or(false) {
+        db.set_closing(id, true).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 仕訳の修正(複合仕訳への変更も含む)。修正した仕訳は「要確認」が外れる
+#[tauri::command]
+async fn update_entry(
+    state: State<'_, AppState>,
+    client_id: i64,
+    id: i64,
+    entry: NewEntry,
+    closing: Option<bool>,
+) -> Result<(), String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    client.check_date(entry.date.trim())?;
+    let db = state.open_db(client_id)?;
+    db.update_entry(id, &entry)?;
+    if let Some(c) = closing {
+        db.set_closing(id, c).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_sub_accounts(state: State<'_, AppState>, client_id: i64) -> Result<Vec<SubAccount>, String> {
+    state.open_db(client_id)?.sub_accounts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_sub_account(
+    state: State<'_, AppState>,
+    client_id: i64,
+    account_id: i64,
+    name: String,
+) -> Result<i64, String> {
+    state.open_db(client_id)?.add_sub_account(account_id, &name)
+}
+
+#[tauri::command]
+async fn delete_entry(state: State<'_, AppState>, client_id: i64, id: i64) -> Result<(), String> {
+    let db = state.open_db(client_id)?;
+    if db.is_confirmed(id).map_err(|e| e.to_string())? {
+        return Err("確定済みの仕訳は削除できません。先に「確定解除」してください".into());
+    }
+    db.delete_entry(id).map_err(|e| e.to_string())
+}
+
+/// 仕訳を確定する(確定済みはICSへの出力対象になり、修正・削除できなくなる)
+#[tauri::command]
+async fn confirm_entries(state: State<'_, AppState>, client_id: i64, ids: Vec<i64>) -> Result<usize, String> {
+    state.open_db(client_id)?.confirm_entries(&ids).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn unconfirm_entry(state: State<'_, AppState>, client_id: i64, id: i64) -> Result<(), String> {
+    state.open_db(client_id)?.unconfirm_entry(id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mark_reviewed(state: State<'_, AppState>, client_id: i64, id: i64) -> Result<(), String> {
+    state.open_db(client_id)?.mark_reviewed(id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trial_balance(
+    state: State<'_, AppState>,
+    client_id: i64,
+    fy_start: String,
+    from: String,
+    to: String,
+    tax_view: String,
+) -> Result<TrialBalance, String> {
+    let fem = state.fiscal_end_month(client_id)?;
+    state
+        .open_db(client_id)?
+        .trial_balance(&fy_start, &from, &to, fem, TaxView::parse(&tax_view))
+        .map_err(|e| e.to_string())
+}
+
+// ---------- 消費税の設定 ----------
+
+#[tauri::command]
+async fn get_tax_settings(state: State<'_, AppState>, client_id: i64) -> Result<Vec<TaxSetting>, String> {
+    state.open_db(client_id)?.tax_settings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_tax_setting(state: State<'_, AppState>, client_id: i64, setting: TaxSetting) -> Result<(), String> {
+    state.open_db(client_id)?.save_tax_setting(setting)
+}
+
+#[tauri::command]
+async fn delete_tax_setting(state: State<'_, AppState>, client_id: i64, fiscal_year: i64) -> Result<(), String> {
+    state
+        .open_db(client_id)?
+        .delete_tax_setting(fiscal_year)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn period_totals(
+    state: State<'_, AppState>,
+    client_id: i64,
+    from: String,
+    to: String,
+) -> Result<PeriodTotals, String> {
+    let fem = state.fiscal_end_month(client_id)?;
+    state.open_db(client_id)?.period_totals(&from, &to, fem).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn monthly_summary(
+    state: State<'_, AppState>,
+    client_id: i64,
+    from: String,
+    to: String,
+) -> Result<Vec<MonthRow>, String> {
+    let fem = state.fiscal_end_month(client_id)?;
+    state.open_db(client_id)?.monthly(&from, &to, fem).map_err(|e| e.to_string())
+}
+
+// ---------- 証憑 ----------
+
+#[tauri::command]
+async fn list_evidences(state: State<'_, AppState>, client_id: i64) -> Result<Vec<Evidence>, String> {
+    state.open_db(client_id)?.evidences().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn retry_evidence(state: State<'_, AppState>, client_id: i64, id: i64) -> Result<(), String> {
+    state.open_db(client_id)?.retry_evidence(id).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct EvidenceFile {
+    file_name: String,
+    mime: String,
+    data: String,
+}
+
+/// 確認画面で表示するために証憑ファイルを読み出す(base64)
+#[tauri::command]
+async fn read_evidence(state: State<'_, AppState>, client_id: i64, evidence_id: i64) -> Result<EvidenceFile, String> {
+    use base64::Engine;
+    let path = state
+        .open_db(client_id)?
+        .evidence_path(evidence_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("証憑が見つかりません")?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("証憑ファイルを読み込めません({path}): {e}"))?;
+    let ext = std::path::Path::new(&path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mime = match ext.as_str() {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    };
+    Ok(EvidenceFile {
+        file_name: std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        mime: mime.to_string(),
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
+// ---------- ICS連携 ----------
+
+#[tauri::command]
+async fn ics_info(state: State<'_, AppState>, client_id: i64) -> Result<ics::IcsInfo, String> {
+    state.open_db(client_id)?.ics_info().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_ics_meta(
+    state: State<'_, AppState>,
+    client_id: i64,
+    company_code: String,
+    company_name: String,
+) -> Result<(), String> {
+    state.open_db(client_id)?.save_ics_meta(&company_code, &company_name)
+}
+
+#[tauri::command]
+async fn set_ics_map(
+    state: State<'_, AppState>,
+    client_id: i64,
+    account_id: i64,
+    ics_code: Option<i64>,
+) -> Result<(), String> {
+    state.open_db(client_id)?.set_ics_map(account_id, ics_code)
+}
+
+#[tauri::command]
+async fn set_sub_ics_branch(
+    state: State<'_, AppState>,
+    client_id: i64,
+    sub_id: i64,
+    branch: Option<i64>,
+) -> Result<(), String> {
+    state.open_db(client_id)?.set_sub_ics_branch(sub_id, branch)
+}
+
+/// ICSの「科目名称一覧」CSVを取り込む
+#[tauri::command]
+async fn import_ics_accounts(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+) -> Result<ics::AccountImportResult, String> {
+    let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
+    let list = ics::parse_ics_accounts(&text);
+    if list.is_empty() {
+        return Err("科目を読み取れませんでした。ICSの「科目名称一覧」CSVを選んでください".into());
+    }
+    state.open_db(client_id)?.import_ics_accounts(&list)
+}
+
+/// ICSの仕訳CSVから枝番(補助科目)を取り込む
+#[tauri::command]
+async fn import_ics_branches(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+) -> Result<ics::BranchImportResult, String> {
+    let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
+    let list = ics::parse_ics_branches(&text);
+    if list.is_empty() {
+        return Err("枝番を読み取れませんでした。ICSの仕訳CSV(借方枝番・貸方枝番の列があるもの)を選んでください".into());
+    }
+    state.open_db(client_id)?.import_ics_branches(&list)
+}
+
+/// Claudeなどで作った仕訳(JSON)を取り込む
+#[tauri::command]
+async fn import_entries_file(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+) -> Result<ics::ImportResult, String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
+    ics::import_entries(&state.open_db(client_id)?, &client, &text)
+}
+
+/// ICSの仕訳CSV(進行期のデータ)の内容確認
+#[tauri::command]
+async fn ics_journal_preview(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+) -> Result<ics::journal::JournalPreview, String> {
+    let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
+    ics::journal::preview(&state.open_db(client_id)?, &text)
+}
+
+#[derive(serde::Deserialize)]
+struct NewIcsAccountArg {
+    code: i64,
+    name: String,
+    template_id: i64,
+}
+
+/// ICSにだけある科目を、この顧問先の勘定科目として追加する
+#[tauri::command]
+async fn add_ics_accounts(
+    state: State<'_, AppState>,
+    client_id: i64,
+    items: Vec<NewIcsAccountArg>,
+) -> Result<usize, String> {
+    let items: Vec<ics::journal::NewIcsAccount> = items
+        .into_iter()
+        .map(|i| ics::journal::NewIcsAccount { code: i.code, name: i.name, template_id: i.template_id })
+        .collect();
+    state.open_db(client_id)?.add_ics_accounts(&items)
+}
+
+/// ICSの仕訳CSVを取り込む(確定済みの仕訳になり、ICSへは出力されない)
+#[tauri::command]
+async fn import_ics_journal(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+    replace: bool,
+) -> Result<ics::journal::JournalImportResult, String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
+    ics::journal::import_journal(&state.open_db(client_id)?, &client, &text, replace)
+}
+
+/// 開始残高(ICSの試算表の貸借対照表)の内容確認
+#[tauri::command]
+async fn ics_opening_preview(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+    use_previous: bool,
+) -> Result<ics::opening::OpeningPreview, String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
+    ics::opening::preview(&state.open_db(client_id)?, &client, &text, use_previous)
+}
+
+/// 開始残高を取り込む(会計期間の開始日の前日付けの1本の仕訳。確定済み・ICSへは出力しない)
+#[tauri::command]
+async fn import_ics_opening(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+    use_previous: bool,
+    replace: bool,
+) -> Result<ics::opening::OpeningImportResult, String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
+    ics::opening::import(&state.open_db(client_id)?, &client, &text, use_previous, replace)
+}
+
+/// 決算書(貸借対照表・損益計算書・販売費及び一般管理費の内訳)
+#[tauri::command]
+async fn financial_statements(
+    state: State<'_, AppState>,
+    client_id: i64,
+    from: String,
+    to: String,
+    tax_view: String,
+) -> Result<statements::Statements, String> {
+    let fem = state.fiscal_end_month(client_id)?;
+    statements::build(&state.open_db(client_id)?, &from, &to, fem, db::TaxView::parse(&tax_view))
+}
+
+/// 確定済みの仕訳をマネーフォワード クラウド会計の仕訳インポートCSV(Shift-JIS)として書き出す
+#[tauri::command]
+async fn export_mf(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+    from: String,
+    to: String,
+) -> Result<ics::ExportResult, String> {
+    let (bytes, result) = mf::build_export(&state.open_db(client_id)?, &from, &to)?;
+    std::fs::write(&path, bytes).map_err(|e| format!("ファイルを書き込めません: {e}"))?;
+    Ok(result)
+}
+
+/// 確定済みの仕訳をICSの仕訳インポートCSV(db仕訳形式・Shift-JIS)として書き出す
+#[tauri::command]
+async fn export_ics(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+    from: String,
+    to: String,
+) -> Result<ics::ExportResult, String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    let (bytes, result) = ics::build_export(&state.open_db(client_id)?, &client, &from, &to)?;
+    std::fs::write(&path, bytes).map_err(|e| format!("ファイルを書き込めません: {e}"))?;
+    Ok(result)
+}
+
+/// 次の巡回を待たずに今すぐフォルダを確認して処理する
+#[tauri::command]
+async fn scan_now(app: AppHandle) -> Result<(), String> {
+    processor::run_cycle(&app).await
+}
+
+// ---------- ダッシュボード ----------
+
+#[derive(Serialize)]
+struct ClientOverview {
+    client: Client,
+    evidence: EvidenceCounts,
+    needs_review: i64,
+    /// 未確定の仕訳(確認待ち)の件数
+    unconfirmed: i64,
+    month: PeriodTotals,
+    error: Option<String>,
+}
+
+#[tauri::command]
+async fn dashboard_overview(
+    state: State<'_, AppState>,
+    month_from: String,
+    month_to: String,
+) -> Result<Vec<ClientOverview>, String> {
+    let clients = state.registry.lock().unwrap().list().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for client in clients {
+        let built = (|| -> Result<(EvidenceCounts, i64, i64, PeriodTotals), String> {
+            let db = state.open_db(client.id)?;
+            Ok((
+                db.evidence_counts().map_err(|e| e.to_string())?,
+                db.needs_review_count().map_err(|e| e.to_string())?,
+                db.unconfirmed_count().map_err(|e| e.to_string())?,
+                db.period_totals(&month_from, &month_to, client.fiscal_end_month).map_err(|e| e.to_string())?,
+            ))
+        })();
+        match built {
+            Ok((evidence, needs_review, unconfirmed, month)) => {
+                out.push(ClientOverview { client, evidence, needs_review, unconfirmed, month, error: None })
+            }
+            Err(e) => out.push(ClientOverview {
+                client,
+                evidence: EvidenceCounts::default(),
+                needs_review: 0,
+                unconfirmed: 0,
+                month: PeriodTotals::default(),
+                error: Some(e),
+            }),
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+struct ProcessorStatus {
+    has_api_key: bool,
+    model: String,
+    last_error: Option<String>,
+}
+
+#[tauri::command]
+async fn processor_status(state: State<'_, AppState>) -> Result<ProcessorStatus, String> {
+    Ok(ProcessorStatus {
+        has_api_key: processor::get_api_key().is_some(),
+        model: state.model(),
+        last_error: state.last_error.lock().unwrap().clone(),
+    })
+}
+
+#[tauri::command]
+async fn save_model(state: State<'_, AppState>, model: String) -> Result<(), String> {
+    if model.trim().is_empty() {
+        return Err("モデル名を入力してください".into());
+    }
+    state.registry.lock().unwrap().set_setting("model", model.trim())
+}
+
+#[tauri::command]
+async fn save_api_key(key: String) -> Result<(), String> {
+    if key.trim().is_empty() {
+        return Err("APIキーを入力してください".into());
+    }
+    processor::save_api_key(&key)
+}
+
+// ---------- Claudeに相談 ----------
+
+#[tauri::command]
+async fn ask_claude(
+    state: State<'_, AppState>,
+    client_id: i64,
+    question: String,
+) -> Result<String, String> {
+    let api_key = processor::get_api_key()
+        .ok_or_else(|| "APIキーが未設定です。「設定」から登録してください".to_string())?;
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    let model = state.model();
+    let context = {
+        let db = state.open_db(client_id)?;
+        let side = |e: &db::Entry, side: &str| {
+            e.lines
+                .iter()
+                .filter(|l| l.side == side)
+                .map(|l| {
+                    let name = match &l.sub {
+                        Some(s) => format!("{}/{s}", l.account),
+                        None => l.account.clone(),
+                    };
+                    if e.lines.len() > 2 { format!("{name}({}円)", l.amount) } else { name }
+                })
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        db.entries()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .take(100)
+            .map(|e| {
+                format!(
+                    "{} {} 借方:{} 貸方:{} {}円{}",
+                    e.date,
+                    e.description,
+                    side(e, "debit"),
+                    side(e, "credit"),
+                    e.amount,
+                    if e.needs_review { " [要確認]" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let body = json!({
+        "model": model,
+        "max_tokens": 1024,
+        "system": format!(
+            "あなたは日本の会計・税務に詳しいアシスタントです。顧問先「{}」の仕訳データに基づいて、簡潔に日本語で回答してください。",
+            client.name
+        ),
+        "messages": [{
+            "role": "user",
+            "content": format!("【仕訳データ(新しい順・最大100件)】\n{}\n\n【質問】\n{}", context, question)
+        }]
+    });
+    let res = reqwest::Client::new()
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = res.status();
+    let v: Value = res.json().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("APIエラー({}): {}", status, v["error"]["message"].as_str().unwrap_or("")));
+    }
+    Ok(v["content"][0]["text"].as_str().unwrap_or("").to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(data_dir.join("clients"))?;
+            let registry = Registry::open(&data_dir.join("registry.sqlite3"))?;
+            app.manage(AppState {
+                data_dir,
+                registry: Mutex::new(registry),
+                cycle_lock: tokio::sync::Mutex::new(()),
+                last_error: Mutex::new(None),
+            });
+
+            // バックグラウンドで証憑フォルダを巡回して自動仕訳する
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    if let Err(e) = processor::run_cycle(&handle).await {
+                        eprintln!("証憑処理エラー: {e}");
+                    }
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_clients,
+            add_client,
+            update_client,
+            list_accounts,
+            list_sub_accounts,
+            add_sub_account,
+            list_entries,
+            add_entry,
+            update_entry,
+            delete_entry,
+            mark_reviewed,
+            confirm_entries,
+            unconfirm_entry,
+            read_evidence,
+            ics_info,
+            save_ics_meta,
+            set_ics_map,
+            set_sub_ics_branch,
+            import_ics_accounts,
+            import_ics_branches,
+            import_entries_file,
+            export_ics,
+            export_mf,
+            financial_statements,
+            ics_journal_preview,
+            add_ics_accounts,
+            import_ics_journal,
+            ics_opening_preview,
+            import_ics_opening,
+            trial_balance,
+            get_tax_settings,
+            save_tax_setting,
+            delete_tax_setting,
+            period_totals,
+            monthly_summary,
+            list_evidences,
+            retry_evidence,
+            scan_now,
+            dashboard_overview,
+            processor_status,
+            save_api_key,
+            save_model,
+            ask_claude
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

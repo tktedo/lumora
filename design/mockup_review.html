@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lumora 確認画面モック</title>
+<style>
+:root{
+  --bg:#f5f6f8; --panel:#fff; --line:#e3e6ea; --text:#1d2430; --sub:#6b7480;
+  --accent:#2f6fed; --accent-weak:#e8f0ff; --ok:#1f9d55; --ok-weak:#e6f6ec;
+  --warn:#c77700; --warn-weak:#fff3dc; --err:#d6392f; --err-weak:#fdeceb;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#14171c;--panel:#1c2028;--line:#2b313b;--text:#e6e9ee;--sub:#8d97a5;
+  --accent:#6b9bff;--accent-weak:#1e2a45;--ok:#4cc27c;--ok-weak:#17301f;
+  --warn:#e8a43a;--warn-weak:#3a2d12;--err:#f06a60;--err-weak:#3a1c1a}
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:14px/1.5 "Yu Gothic UI","Meiryo",system-ui,sans-serif;display:flex;flex-direction:column}
+.num{font-variant-numeric:tabular-nums}
+/* top bar */
+header{display:flex;align-items:center;gap:16px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+.logo{font-weight:700;letter-spacing:.02em}
+.client{font-weight:600}
+.client small{color:var(--sub);font-weight:400;margin-left:8px}
+.progress{margin-left:auto;display:flex;align-items:center;gap:12px;color:var(--sub);font-size:13px}
+.bar{width:160px;height:6px;background:var(--line);border-radius:3px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--ok);width:0;transition:width .2s}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600}
+.b-warn{background:var(--warn-weak);color:var(--warn)}
+.b-err{background:var(--err-weak);color:var(--err)}
+.b-ok{background:var(--ok-weak);color:var(--ok)}
+.b-new{background:var(--accent-weak);color:var(--accent)}
+/* layout */
+main{flex:1;min-height:0;display:grid;grid-template-columns:320px 1fr}
+.right{min-height:0;display:flex;flex-direction:column}
+.evsec{flex:1;min-height:0;border-right:0}
+.jsec{flex:none;max-height:56%;border-top:2px solid var(--line);border-right:0;background:var(--panel)}
+.meta{display:grid;grid-template-columns:130px 1fr auto;gap:10px;align-items:end}
+.notes{display:flex;gap:10px;flex-wrap:wrap}
+.notes>div{flex:1;min-width:260px}
+.tgrid{display:grid;grid-template-columns:1fr 1fr;gap:0;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.col{padding:10px 12px}
+.col+.col{border-left:1px solid var(--line)}
+.col h4{margin:0 0 6px;font-size:13px;display:flex;align-items:center;gap:8px}
+.col.d h4{color:var(--accent)} .col.c h4{color:var(--warn)}
+.col.d{background:linear-gradient(var(--accent-weak),transparent 38px)}
+.col.c{background:linear-gradient(var(--warn-weak),transparent 38px)}
+.lh,.ln{display:grid;grid-template-columns:1.1fr 1fr 1.1fr 96px 24px;gap:4px}
+.lh{font-size:11px;color:var(--sub);margin-bottom:2px}
+.ln{margin-bottom:4px}
+.x{padding:0;width:24px;border:0;background:transparent;color:var(--sub);font-size:16px}
+.add{font-size:12px;padding:2px 8px;color:var(--sub);border-style:dashed}
+.sum{margin-left:auto;font-weight:700}
+section{min-height:0;display:flex;flex-direction:column;border-right:1px solid var(--line)}
+section:last-child{border-right:0}
+.head{padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel);font-weight:600;display:flex;align-items:center;gap:8px}
+.head .tabs{margin-left:auto;display:flex;gap:4px}
+.tab{border:1px solid var(--line);background:transparent;color:var(--sub);padding:2px 10px;border-radius:14px;font-size:12px;cursor:pointer}
+.tab.on{background:var(--accent-weak);color:var(--accent);border-color:transparent;font-weight:600}
+.scroll{overflow:auto;flex:1}
+/* list */
+.item{padding:10px 14px;border-bottom:1px solid var(--line);cursor:pointer;display:grid;grid-template-columns:1fr auto;gap:2px 8px;background:var(--panel)}
+.item:hover{background:var(--accent-weak)}
+.item.sel{background:var(--accent-weak);box-shadow:inset 3px 0 0 var(--accent)}
+.item .t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item .a{text-align:right;font-weight:600}
+.item .m{color:var(--sub);font-size:12px;grid-column:1/-1;display:flex;gap:6px;align-items:center}
+.item.done{opacity:.55}
+.item.done .t{text-decoration:line-through}
+/* evidence */
+.evidence{background:var(--bg);padding:24px;display:flex;justify-content:center}
+.paper{background:#fff;color:#222;width:100%;max-width:560px;min-height:640px;padding:36px 40px;box-shadow:0 1px 3px rgba(0,0,0,.18);font-size:13px}
+.paper h3{margin:0 0 4px;font-size:18px;text-align:center;letter-spacing:.3em}
+.paper .row{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px dotted #bbb}
+.paper .tot{font-weight:700;font-size:15px;border-bottom:2px solid #222}
+.hl{background:#fff3a8;padding:0 3px;border-radius:2px}
+.ev-tools{margin-left:auto;font-weight:400;color:var(--sub);font-size:12px}
+/* editor */
+.editor{padding:14px;display:flex;flex-direction:column;gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
+.reason{background:var(--accent-weak);border-radius:8px;padding:10px 12px;font-size:13px}
+.reason b{color:var(--accent)}
+.warnbox{background:var(--warn-weak);color:var(--warn);border-radius:8px;padding:8px 12px;font-size:13px}
+label{display:block;font-size:12px;color:var(--sub);margin-bottom:2px}
+input,select{width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--text);font:inherit}
+input:focus,select:focus{outline:2px solid var(--accent);outline-offset:-1px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+table{width:100%;border-collapse:collapse}
+th{font-size:12px;color:var(--sub);font-weight:500;text-align:left;padding:2px 4px}
+td{padding:3px 3px;vertical-align:top}
+td input,td select{padding:5px 6px;font-size:13px}
+.side{font-size:12px;font-weight:700;padding:0 6px;border-radius:4px;text-align:center;line-height:26px}
+.side.d{background:var(--accent-weak);color:var(--accent)}
+.side.c{background:var(--warn-weak);color:var(--warn)}
+.balance{display:flex;justify-content:space-between;margin-top:8px;font-size:13px}
+.balance .ok{color:var(--ok);font-weight:600}
+.balance .ng{color:var(--err);font-weight:600}
+footer{padding:12px 14px;border-top:1px solid var(--line);background:var(--panel);display:flex;gap:8px;align-items:center}
+button{font:inherit;border-radius:6px;padding:7px 14px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer}
+button.primary{background:var(--accent);color:#fff;border-color:transparent;font-weight:600;margin-left:auto}
+button:hover{filter:brightness(.97)}
+kbd{font:11px ui-monospace,monospace;background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:0 5px;color:var(--sub)}
+.hint{color:var(--sub);font-size:12px}
+.note{position:fixed;bottom:8px;left:50%;transform:translateX(-50%);background:var(--text);color:var(--bg);padding:4px 14px;border-radius:14px;font-size:12px;opacity:.85}
+@media (max-width:1100px){main{grid-template-columns:260px 1fr}}
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">Lumora</span>
+  <span class="client">サンプル旅館㈱<small>2027年5月期 ／ 2026年10月分 ／ MF</small></span>
+  <span class="progress">
+    <span id="cnt">0 / 0 確定</span>
+    <span class="bar"><i id="bar"></i></span>
+  </span>
+</header>
+<main>
+  <!-- 左：仕訳リスト -->
+  <section>
+    <div class="head">確認する仕訳
+      <span class="tabs">
+        <button class="tab on" data-f="todo">未確定</button>
+        <button class="tab" data-f="all">すべて</button>
+      </span>
+    </div>
+    <div class="scroll" id="list"></div>
+  </section>
+
+  <div class="right">
+    <!-- 上：証憑 -->
+    <section class="evsec">
+      <div class="head">証憑 <span class="ev-tools" id="evname"></span></div>
+      <div class="scroll evidence"><div class="paper" id="paper"></div></div>
+    </section>
+
+    <!-- 下：仕訳（借方｜貸方） -->
+    <section class="jsec">
+      <div class="scroll editor" id="editor"></div>
+      <footer>
+        <span id="bal" style="display:flex;gap:14px;align-items:center"></span>
+        <span class="hint" style="margin-left:auto"><kbd>↑</kbd><kbd>↓</kbd> 移動　<kbd>Ctrl</kbd>+<kbd>Enter</kbd> 確定して次へ</span>
+        <button id="skip">あとで</button>
+        <button class="primary" id="ok" style="margin-left:0">確定して次へ</button>
+      </footer>
+    </section>
+  </div>
+</main>
+<div class="note">デザイン確認用モック（ダミーデータ・実データなし）</div>
+
+<script>
+const ACCOUNTS=["現金","普通預金","売掛金","未収入金","買掛金","未払金","売上高","支払手数料","水道光熱費","通信費","消耗品費","旅費交通費","仕入高","租税公課","雑費"];
+const TAX=["対象外","課税売上 10%","課税仕入 10%","課税仕入 8%(軽)","非課税"];
+const data=[
+ {id:1,date:"2026/10/31",title:"楽天トラベル 売上（宿泊）",kind:"売上",conf:98,state:"todo",
+  ev:{name:"売上_楽天トラベル 2026年10月.pdf",head:"お支払明細書",rows:[["ご利用期間","2026年10月1日〜10月31日"],["宿泊料金（カード決済・ポイント利用額）","480,000"],["カード決済代行手数料","▲ 10,500"]],tot:["お振込予定額","469,500"],hl:["480,000","▲ 10,500"]},
+  reason:"過去6か月、同じ取引先は『売掛金／売上高(宿泊)』で処理されています。",
+  lines:[["D","売掛金","楽天グループ㈱","対象外",480000],["C","売上高","宿泊","課税売上 10%",480000]]},
+ {id:2,date:"2026/10/31",title:"楽天トラベル 決済手数料",kind:"経費",conf:96,state:"todo",
+  ev:null,reason:"明細書の手数料行です。過去は『支払手数料(楽天クレジット)』。",
+  lines:[["D","支払手数料","楽天クレジット","課税仕入 10%",10500],["C","売掛金","楽天グループ㈱","対象外",10500]]},
+ {id:3,date:"2026/10/12",title:"電気料金 10月分",kind:"経費",conf:71,state:"todo",
+  ev:{name:"経費_電気_2026年10月.pdf",head:"電気ご使用量のお知らせ",rows:[["ご使用期間","9/10〜10/9"],["電力量料金","142,380"],["再エネ賦課金","12,060"],["消費税相当額","15,444"]],tot:["ご請求金額","169,884"],hl:["169,884"]},
+  reason:"使用期間が月をまたいでいます。過去は支払日基準で計上されています。",warn:"請求書のインボイス登録番号が読み取れませんでした。税区分を確認してください。",
+  lines:[["D","水道光熱費","","課税仕入 10%",169884],["C","未払金","関西電力","対象外",169884]]},
+ {id:4,date:"2026/10/20",title:"じゃらん 売上（宿泊）",kind:"売上",conf:93,state:"todo",
+  ev:{name:"売上_じゃらん 2026年10月.pdf",head:"精算書",rows:[["対象","10月宿泊分"],["宿泊料金合計","388,200"],["販売手数料(10%)","▲ 38,820"]],tot:["精算額","349,380"],hl:["388,200"]},
+  reason:"過去は売上を総額で計上し、手数料を別仕訳にしています。",
+  lines:[["D","売掛金","㈱リクルート","対象外",388200],["C","売上高","宿泊","課税売上 10%",388200]]},
+ {id:5,date:"2026/10/25",title:"水道料金（新規の取引先）",kind:"経費",conf:54,state:"todo",
+  ev:{name:"経費_水道_2026年10月.pdf",head:"水道料金のお知らせ",rows:[["検針日","10/25"],["基本料金","3,200"],["従量料金","18,640"]],tot:["お支払額","23,980"],hl:["23,980"]},
+  reason:"この取引先は初めてです。科目は推測です。",warn:"初めての取引先です。補助科目と税区分を確認してください。",
+  lines:[["D","水道光熱費","","課税仕入 10%",23980],["C","未払金","","対象外",23980]]},
+];
+let cur=0, filter="todo";
+const yen=n=>Number(n||0).toLocaleString("ja-JP");
+const $=s=>document.querySelector(s);
+
+function renderList(){
+  const el=$("#list"); el.innerHTML="";
+  data.forEach((d,i)=>{
+    if(filter==="todo"&&d.state==="done")return;
+    const div=document.createElement("div");
+    div.className="item"+(i===cur?" sel":"")+(d.state==="done"?" done":"");
+    const amt=d.lines.filter(l=>l[0]==="D").reduce((s,l)=>s+l[4],0);
+    const flag=d.state==="done"?'<span class="badge b-ok">確定</span>':
+      d.conf<60?'<span class="badge b-err">要確認</span>':
+      d.conf<80?'<span class="badge b-warn">要確認</span>':'<span class="badge b-new">高</span>';
+    div.innerHTML=`<span class="t">${d.title}</span><span class="a num">${yen(amt)}</span>
+      <span class="m">${d.date} ・ ${d.kind} ・ ${flag} <span class="num">${d.conf}%</span></span>`;
+    div.onclick=()=>{cur=i;render()};
+    el.appendChild(div);
+  });
+  const done=data.filter(d=>d.state==="done").length;
+  $("#cnt").textContent=`${done} / ${data.length} 確定`;
+  $("#bar").style.width=(done/data.length*100)+"%";
+}
+function renderEvidence(){
+  const d=data[cur],e=d.ev;
+  $("#evname").textContent=e?e.name:"（証憑：同じ明細書の別行）";
+  const p=$("#paper");
+  if(!e){p.innerHTML=`<h3>${data[0].ev.head}</h3><p style="text-align:center;color:#888">同じ明細書の手数料行</p>`+
+    data[0].ev.rows.map(r=>`<div class="row"><span>${r[0]}</span><span class="num">${r[1]==="▲ 10,500"?'<span class="hl">'+r[1]+'</span>':r[1]}</span></div>`).join("")+
+    `<div class="row tot"><span>${data[0].ev.tot[0]}</span><span class="num">${data[0].ev.tot[1]}</span></div>`;return}
+  const hl=v=>e.hl.includes(v)?`<span class="hl">${v}</span>`:v;
+  p.innerHTML=`<h3>${e.head}</h3><p style="text-align:center;color:#888;margin:0 0 20px">サンプル旅館株式会社 御中</p>`+
+    e.rows.map(r=>`<div class="row"><span>${r[0]}</span><span class="num">${hl(r[1])}</span></div>`).join("")+
+    `<div class="row tot"><span>${e.tot[0]}</span><span class="num">${hl(e.tot[1])}</span></div>`;
+}
+function opts(arr,v){return arr.map(a=>`<option${a===v?" selected":""}>${a}</option>`).join("")}
+function sideCol(d,side){
+  const idx=d.lines.map((l,i)=>i).filter(i=>d.lines[i][0]===side);
+  const sum=idx.reduce((t,i)=>t+d.lines[i][4],0);
+  const rows=idx.map(i=>{const l=d.lines[i];return `<div class="ln">
+    <select data-i="${i}" data-k="1">${opts(ACCOUNTS,l[1])}</select>
+    <input data-i="${i}" data-k="2" value="${l[2]}" placeholder="補助科目">
+    <select data-i="${i}" data-k="3">${opts(TAX,l[3])}</select>
+    <input class="num" data-i="${i}" data-k="4" value="${yen(l[4])}" style="text-align:right">
+    ${idx.length>1?`<button class="x" data-del="${i}" title="行を削除">×</button>`:"<span></span>"}</div>`}).join("");
+  return `<div class="col ${side==="D"?"d":"c"}"><h4>${side==="D"?"借方":"貸方"}<span class="sum num">${yen(sum)}</span></h4>
+    <div class="lh"><span>科目</span><span>補助</span><span>税区分</span><span style="text-align:right">金額</span><span></span></div>
+    ${rows}<button class="add" data-add="${side}">＋ 行を追加</button></div>`;
+}
+function renderEditor(){
+  const d=data[cur];
+  const badge=d.state==="done"?'<span class="badge b-ok">確定済み</span>':`<span class="badge ${d.conf<80?"b-warn":"b-new"}">確信度 ${d.conf}%</span>`;
+  let h=`<div class="meta"><div><label>日付</label><input value="${d.date}"></div>
+    <div><label>摘要</label><input value="${d.title}"></div><div>${badge}</div></div>
+    <div class="notes"><div class="reason"><b>この仕訳の根拠</b>　${d.reason}</div>${d.warn?`<div class="warnbox">⚠ ${d.warn}</div>`:""}</div>
+    <div class="tgrid">${sideCol(d,"D")}${sideCol(d,"C")}</div>`;
+  const ed=$("#editor");
+  ed.innerHTML=h;
+  ed.querySelectorAll("select,input[data-i]").forEach(el=>el.addEventListener("input",()=>{
+    const i=+el.dataset.i,k=+el.dataset.k;
+    d.lines[i][k]=k===4?(Number(el.value.replace(/[^\d]/g,""))||0):el.value;
+    if(k===4){updateSums()}
+    balance();
+  }));
+  ed.querySelectorAll("[data-del]").forEach(b=>b.onclick=()=>{d.lines.splice(+b.dataset.del,1);renderEditor()});
+  ed.querySelectorAll("[data-add]").forEach(b=>b.onclick=()=>{d.lines.push([b.dataset.add,"","", b.dataset.add==="D"?"課税仕入 10%":"対象外",0]);renderEditor()});
+  balance();
+}
+function updateSums(){
+  const d=data[cur];
+  document.querySelectorAll(".col").forEach(col=>{
+    const side=col.classList.contains("d")?"D":"C";
+    col.querySelector(".sum").textContent=yen(d.lines.filter(l=>l[0]===side).reduce((t,l)=>t+l[4],0));
+  });
+}
+function balance(){
+  const d=data[cur];
+  const D=d.lines.filter(l=>l[0]==="D").reduce((s,l)=>s+l[4],0);
+  const C=d.lines.filter(l=>l[0]==="C").reduce((s,l)=>s+l[4],0);
+  const ok=D===C;
+  $("#bal").innerHTML=`<span>借方 <b class="num">${yen(D)}</b>　貸方 <b class="num">${yen(C)}</b></span>
+   <span style="color:var(--${ok?"ok":"err"});font-weight:600">${ok?"✓ 貸借一致":"✗ 貸借が一致しません（差額 "+yen(Math.abs(D-C))+"）"}</span>`;
+  $("#ok").disabled=!ok;$("#ok").style.opacity=ok?1:.4;
+}
+function render(){renderList();renderEvidence();renderEditor()}
+function next(){
+  for(let k=1;k<=data.length;k++){const j=(cur+k)%data.length;if(data[j].state!=="done"){cur=j;return}}
+}
+$("#ok").onclick=()=>{
+  const d=data[cur];
+  if($("#ok").disabled)return;
+  d.state="done";next();render();
+};
+$("#skip").onclick=()=>{next();render()};
+document.querySelectorAll(".tab").forEach(t=>t.onclick=()=>{
+  document.querySelectorAll(".tab").forEach(x=>x.classList.remove("on"));
+  t.classList.add("on");filter=t.dataset.f;renderList()});
+document.addEventListener("keydown",e=>{
+  if(e.ctrlKey&&e.key==="Enter"){$("#ok").click();e.preventDefault()}
+  else if(!/INPUT|SELECT/.test(document.activeElement.tagName)){
+    if(e.key==="ArrowDown"){cur=Math.min(cur+1,data.length-1);render()}
+    if(e.key==="ArrowUp"){cur=Math.max(cur-1,0);render()}
+  }
+});
+render();
+</script>
+</body>
+</html>

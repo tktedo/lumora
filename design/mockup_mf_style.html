@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lumora 画面モック（仕訳帳・振替伝票・試算表）</title>
+<style>
+:root{
+  --bg:#f4f6f9; --panel:#fff; --line:#e1e6ec; --text:#1c2733; --sub:#6b7785;
+  --nav:#1e3a5f; --nav-text:#c9d6e6; --nav-on:#2f5a93;
+  --accent:#2f6fed; --accent-weak:#e8f0ff; --ok:#1f8a54; --ok-weak:#e4f5ec;
+  --warn:#b45309; --warn-weak:#fff3dc; --err:#c0362c; --err-weak:#fdeceb;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#12161c; --panel:#1a1f27; --line:#2a313c; --text:#e5e9ee; --sub:#8b96a4;
+  --nav:#0e1a2b; --nav-text:#aab8cb; --nav-on:#24456e;
+  --accent:#6b9bff; --accent-weak:#1c2a47; --ok:#4cc27c; --ok-weak:#17301f;
+  --warn:#e8a43a; --warn-weak:#3a2d12; --err:#f06a60; --err-weak:#3a1c1a}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:14px/1.5 "Yu Gothic UI","Meiryo",system-ui,sans-serif;display:flex}
+.num{font-variant-numeric:tabular-nums;text-align:right}
+/* サイドバー */
+nav{width:200px;flex:none;background:var(--nav);color:var(--nav-text);display:flex;flex-direction:column;padding:12px 0}
+.logo{color:#fff;font-weight:700;font-size:18px;padding:4px 18px 12px}
+nav a{display:flex;align-items:center;gap:10px;padding:9px 18px;cursor:pointer;color:var(--nav-text);text-decoration:none;border-left:3px solid transparent}
+nav a:hover{background:rgba(255,255,255,.07)}
+nav a.on{background:var(--nav-on);color:#fff;border-left-color:#8fb4ff;font-weight:600}
+nav .grp{font-size:11px;letter-spacing:.08em;padding:14px 18px 4px;color:#7e93b0}
+nav .badge{margin-left:auto;background:#f0b429;color:#3b2a00;border-radius:10px;padding:0 7px;font-size:11px;font-weight:700}
+/* 本体 */
+.wrap{flex:1;min-width:0;display:flex;flex-direction:column}
+.topbar{display:flex;align-items:center;gap:14px;padding:10px 20px;background:var(--panel);border-bottom:1px solid var(--line)}
+.topbar b{font-size:15px}
+.topbar .sub{color:var(--sub);font-size:12px}
+.page{flex:1;overflow:auto;padding:18px 22px}
+h2{font-size:18px;margin:0 0 12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px}
+.filters{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;padding:12px 14px;margin-bottom:12px}
+.filters label{display:block;font-size:12px;color:var(--sub);margin-bottom:2px}
+input,select{padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--text);font:inherit;min-width:0}
+input:focus,select:focus{outline:2px solid var(--accent);outline-offset:-1px}
+button{font:inherit;padding:6px 14px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--text);cursor:pointer}
+button:hover:not(:disabled){background:var(--accent-weak)}
+button:disabled{opacity:.45;cursor:default}
+button.primary{background:var(--accent);color:#fff;border-color:transparent;font-weight:600}
+button.primary:hover:not(:disabled){background:var(--accent);filter:brightness(1.08)}
+button.danger{color:var(--err);border-color:var(--err)}
+table{width:100%;border-collapse:collapse}
+th{font-size:12px;color:var(--sub);font-weight:600;text-align:left;padding:8px 10px;background:var(--bg);border-bottom:1px solid var(--line);position:sticky;top:0}
+td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+tr.row:hover{background:var(--accent-weak)}
+tr.sel{background:var(--accent-weak)}
+.badge2{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600}
+.b-ok{background:var(--ok-weak);color:var(--ok)}
+.b-warn{background:var(--warn-weak);color:var(--warn)}
+.bulk{display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--accent-weak);border-bottom:1px solid var(--line)}
+.sum{padding:10px 14px;display:flex;gap:18px;color:var(--sub);font-size:13px}
+.lk{color:var(--accent);cursor:pointer;text-decoration:underline}
+/* 振替伝票 */
+.slip{max-width:1100px}
+.meta{display:grid;grid-template-columns:150px 1fr 140px;gap:12px;padding:14px;align-items:end}
+.meta label{display:block;font-size:12px;color:var(--sub);margin-bottom:2px}
+.meta input{width:100%}
+.grid{display:grid;grid-template-columns:1fr 1fr;border-top:1px solid var(--line)}
+.col{padding:10px 14px}
+.col+.col{border-left:1px solid var(--line)}
+.col.d{background:linear-gradient(var(--accent-weak),transparent 44px)}
+.col.c{background:linear-gradient(var(--warn-weak),transparent 44px)}
+.col h4{margin:0 0 8px;display:flex;justify-content:space-between}
+.col.d h4 b{color:var(--accent)} .col.c h4 b{color:var(--warn)}
+.ln{display:grid;grid-template-columns:1.2fr 1fr 1fr 110px 24px;gap:4px;margin-bottom:5px}
+.ln input,.ln select{width:100%;padding:5px 6px;font-size:13px}
+.lh{display:grid;grid-template-columns:1.2fr 1fr 1fr 110px 24px;gap:4px;font-size:11px;color:var(--sub);margin-bottom:2px}
+.x{border:0;background:transparent;color:var(--sub);padding:0;font-size:16px}
+.add{border-style:dashed;color:var(--sub);font-size:12px;padding:2px 10px}
+.foot{display:flex;gap:10px;align-items:center;padding:12px 14px;border-top:1px solid var(--line)}
+.foot .st{margin-right:auto}
+.okc{color:var(--ok);font-weight:600} .ngc{color:var(--err);font-weight:600}
+/* 試算表 */
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.seg button{border:0;border-radius:0;background:var(--panel)}
+.seg button.on{background:var(--accent);color:#fff}
+tr.tot td{font-weight:700;background:var(--bg)}
+tr.cat td{font-weight:600;color:var(--sub);background:var(--bg);font-size:12px}
+.note{position:fixed;bottom:8px;right:12px;background:var(--text);color:var(--bg);padding:3px 12px;border-radius:12px;font-size:12px;opacity:.85}
+.toast{position:fixed;top:14px;left:50%;transform:translateX(-50%);background:var(--ok);color:#fff;padding:8px 18px;border-radius:8px;font-weight:600;display:none}
+</style>
+</head>
+<body>
+<nav id="nav"></nav>
+<div class="wrap">
+  <div class="topbar"><b>サンプル旅館㈱</b><span class="sub">2027年5月期（2026/06/01〜2027/05/31）・MF</span></div>
+  <div class="page" id="page"></div>
+</div>
+<div class="toast" id="toast"></div>
+<div class="note">デザイン確認用モック（ダミーデータ）</div>
+
+<script>
+const $=s=>document.querySelector(s);
+const yen=n=>Number(n||0).toLocaleString("ja-JP");
+const ACC=[
+ ["現金","BS","資産"],["普通預金","BS","資産"],["売掛金","BS","資産"],["未払金","BS","負債"],["買掛金","BS","負債"],
+ ["資本金","BS","純資産"],["繰越利益剰余金","BS","純資産"],
+ ["売上高","PL","収益"],["食材仕入高","PL","原価"],["支払手数料","PL","販管費"],["水道光熱費","PL","販管費"],["給料賃金","PL","販管費"],["広告宣伝費","PL","販管費"]];
+const TAX=["対象外","課税売上 10%","課税仕入 10%","課税仕入 (軽)8%","非課税仕入"];
+const OPEN={現金:500000,普通預金:8000000,売掛金:1200000,未払金:-900000,資本金:-5000000,繰越利益剰余金:-3800000}; // 借方+ / 貸方-
+let nextId=15;
+let J=[
+ [1,"2026-09-30","じゃらん 売上（宿泊）",[["D","売掛金","㈱リクルート","対象外",388200],["C","売上高","宿泊","課税売上 10%",388200]],1],
+ [2,"2026-09-30","楽天トラベル 売上（宿泊）",[["D","売掛金","楽天グループ㈱","対象外",450000],["C","売上高","宿泊","課税売上 10%",450000]],1],
+ [3,"2026-10-05","売掛金入金",[["D","普通預金","","対象外",800000],["C","売掛金","","対象外",800000]],1],
+ [4,"2026-10-10","㈱サンプル鮮魚店 食材",[["D","食材仕入高","","課税仕入 (軽)8%",210000],["C","買掛金","㈱サンプル鮮魚店","対象外",210000]],1],
+ [5,"2026-10-12","電気料金 10月分",[["D","水道光熱費","","課税仕入 10%",169884],["C","未払金","関西電力","対象外",169884]],1],
+ [6,"2026-10-20","じゃらん 販売手数料",[["D","支払手数料","じゃらん手数料","課税仕入 10%",38820],["C","売掛金","㈱リクルート","対象外",38820]],1],
+ [7,"2026-10-25","水道料金",[["D","水道光熱費","","課税仕入 10%",23980],["C","未払金","","対象外",23980]],0],
+ [8,"2026-10-31","給与 10月分",[["D","給料賃金","","対象外",98000],["C","未払金","従業員給料","対象外",98000]],1],
+ [9,"2026-10-31","楽天トラベル 売上・手数料",[["D","売掛金","楽天グループ㈱","対象外",360000],["D","支払手数料","楽天クレジット","課税仕入 10%",10500],["C","売上高","宿泊","課税売上 10%",372000]],0],
+ [10,"2026-11-05","買掛金支払（サンプル鮮魚店）",[["D","買掛金","㈱サンプル鮮魚店","対象外",210000],["C","普通預金","","対象外",210000]],0],
+ [11,"2026-11-15","じゃらん 販促パック",[["D","広告宣伝費","じゃらん","課税仕入 10%",22000],["C","未払金","","対象外",22000]],0],
+ [12,"2026-11-20","売上（宿泊）",[["D","売掛金","楽天グループ㈱","対象外",520000],["C","売上高","宿泊","課税売上 10%",520000]],0],
+ [13,"2026-11-28","売掛金入金",[["D","普通預金","","対象外",1000000],["C","売掛金","","対象外",1000000]],0],
+ [14,"2026-11-30","給与 11月分",[["D","給料賃金","","対象外",98000],["C","未払金","従業員給料","対象外",98000]],0],
+];
+const state={view:"journal",from:"2026-06-01",to:"2026-11-30",acc:"",kw:"",st:"",sel:new Set(),editing:null,tbType:"PL",tbMonthly:false,tbTo:"2026-11",draft:null};
+
+function toast(t){const e=$("#toast");e.textContent=t;e.style.display="block";setTimeout(()=>e.style.display="none",1800)}
+const entAmt=e=>e[3].filter(l=>l[0]==="D").reduce((s,l)=>s+l[4],0);
+const sideText=(e,s)=>e[3].filter(l=>l[0]===s).map(l=>l[1]+(l[2]?"／"+l[2]:"")).join("、");
+
+/* ---------- ナビ ---------- */
+const NAV=[["home","ホーム"],["review","確認（証憑）","3"],["grp","帳簿"],["journal","仕訳帳"],["slip","振替伝票"],["tb","試算表"],["fs","決算書"],["grp","決算・税"],["closing","決算整理"],["tax","消費税"],["grp","連携"],["mf","MF連携"],["evidence","証憑フォルダ"],["settings","設定"]];
+function renderNav(){
+  $("#nav").innerHTML='<div class="logo">Lumora</div>'+NAV.map(n=>n[0]==="grp"?`<div class="grp">${n[1]}</div>`:
+   `<a data-v="${n[0]}" class="${state.view===n[0]?"on":""}">${n[1]}${n[2]?`<span class="badge">${n[2]}</span>`:""}</a>`).join("");
+  $("#nav").querySelectorAll("a").forEach(a=>a.onclick=()=>go(a.dataset.v));
+}
+function go(v,opt){state.view=v;if(v==="slip"&&!opt){state.editing=null;state.draft=null}render()}
+
+/* ---------- 仕訳帳 ---------- */
+function filtered(){
+  return J.filter(e=>e[1]>=state.from&&e[1]<=state.to)
+   .filter(e=>!state.acc||e[3].some(l=>l[1]===state.acc))
+   .filter(e=>!state.kw||(e[2]+sideText(e,"D")+sideText(e,"C")).includes(state.kw))
+   .filter(e=>!state.st||(state.st==="done")===!!e[4])
+   .sort((a,b)=>a[1].localeCompare(b[1])||a[0]-b[0]);
+}
+function renderJournal(){
+  const rows=filtered();
+  const selIds=[...state.sel].filter(id=>rows.some(e=>e[0]===id));
+  const selE=selIds.map(id=>J.find(e=>e[0]===id));
+  const canDel=selE.length>0&&selE.every(e=>!e[4]);
+  const canUn=selE.length>0&&selE.every(e=>e[4]);
+  $("#page").innerHTML=`<h2>仕訳帳</h2>
+  <div class="card filters">
+    <div><label>期間</label><input type="date" id="f-from" value="${state.from}"> 〜 <input type="date" id="f-to" value="${state.to}"></div>
+    <div><label>勘定科目</label><select id="f-acc"><option value="">すべて</option>${ACC.map(a=>`<option${a[0]===state.acc?" selected":""}>${a[0]}</option>`).join("")}</select></div>
+    <div><label>キーワード</label><input id="f-kw" value="${state.kw}" placeholder="摘要・科目・補助科目"></div>
+    <div><label>状態</label><select id="f-st"><option value="">すべて</option><option value="draft"${state.st==="draft"?" selected":""}>未確定</option><option value="done"${state.st==="done"?" selected":""}>確定済み</option></select></div>
+    <button id="f-clear">条件をクリア</button>
+  </div>
+  <div class="card">
+    ${selE.length?`<div class="bulk"><b>${selE.length}件を選択中</b>
+      <button class="danger" id="b-del" ${canDel?"":"disabled"} title="${canDel?"":"確定済みの仕訳は削除できません。先に確定解除してください"}>削除</button>
+      <button id="b-un" ${canUn?"":"disabled"}>確定解除</button>
+      <button id="b-cf" ${selE.every(e=>!e[4])?"":"disabled"}>確定</button>
+      <span class="sub" style="color:var(--sub);font-size:12px">${canDel||canUn?"":"確定済みと未確定が混ざっています"}</span></div>`:""}
+    <table><thead><tr><th style="width:30px"><input type="checkbox" id="all"></th><th style="width:100px">日付</th><th>借方</th><th>貸方</th><th style="width:110px" class="num">金額</th><th>摘要</th><th style="width:80px">状態</th><th style="width:110px"></th></tr></thead><tbody>
+    ${rows.map(e=>`<tr class="row ${state.sel.has(e[0])?"sel":""}" data-id="${e[0]}">
+      <td><input type="checkbox" class="ck" ${state.sel.has(e[0])?"checked":""}></td>
+      <td>${e[1].replace(/-/g,"/")}</td><td>${sideText(e,"D")}</td><td>${sideText(e,"C")}</td>
+      <td class="num">${yen(entAmt(e))}</td><td>${e[2]}</td>
+      <td>${e[4]?'<span class="badge2 b-ok">確定</span>':'<span class="badge2 b-warn">未確定</span>'}</td>
+      <td>${e[4]?`<button class="un" data-id="${e[0]}">確定解除</button>`:`<button class="ed" data-id="${e[0]}">編集</button>`}</td></tr>`).join("")}
+    </tbody></table>
+    <div class="sum"><span>${rows.length}件</span><span>金額合計 <b class="num">${yen(rows.reduce((s,e)=>s+entAmt(e),0))}</b></span><span>確定 ${rows.filter(e=>e[4]).length} ／ 未確定 ${rows.filter(e=>!e[4]).length}</span></div>
+  </div>`;
+  const rerender=()=>renderJournal();
+  $("#f-from").onchange=e=>{state.from=e.target.value;rerender()};
+  $("#f-to").onchange=e=>{state.to=e.target.value;rerender()};
+  $("#f-acc").onchange=e=>{state.acc=e.target.value;rerender()};
+  $("#f-st").onchange=e=>{state.st=e.target.value;rerender()};
+  $("#f-kw").onchange=e=>{state.kw=e.target.value;rerender()};
+  $("#f-clear").onclick=()=>{state.acc="";state.kw="";state.st="";state.from="2026-06-01";state.to="2026-11-30";rerender()};
+  $("#all").checked=rows.length>0&&rows.every(e=>state.sel.has(e[0]));
+  $("#all").onchange=e=>{rows.forEach(r=>e.target.checked?state.sel.add(r[0]):state.sel.delete(r[0]));rerender()};
+  document.querySelectorAll(".ck").forEach(c=>c.onchange=()=>{const id=+c.closest("tr").dataset.id;c.checked?state.sel.add(id):state.sel.delete(id);rerender()});
+  document.querySelectorAll(".ed").forEach(b=>b.onclick=ev=>{ev.stopPropagation();openSlip(+b.dataset.id)});
+  document.querySelectorAll(".un").forEach(b=>b.onclick=ev=>{ev.stopPropagation();J.find(e=>e[0]===+b.dataset.id)[4]=0;toast("確定を解除しました");rerender()});
+  document.querySelectorAll("tr.row").forEach(tr=>tr.ondblclick=()=>{const e=J.find(x=>x[0]===+tr.dataset.id);if(!e[4])openSlip(e[0])});
+  if($("#b-del"))$("#b-del").onclick=()=>{if(confirm(selE.length+"件の仕訳を削除します。よろしいですか?")){J=J.filter(e=>!state.sel.has(e[0]));state.sel.clear();toast("削除しました");rerender()}};
+  if($("#b-un"))$("#b-un").onclick=()=>{selE.forEach(e=>e[4]=0);toast("確定を解除しました");rerender()};
+  if($("#b-cf"))$("#b-cf").onclick=()=>{selE.forEach(e=>e[4]=1);state.sel.clear();toast("確定しました");rerender()};
+}
+
+/* ---------- 振替伝票 ---------- */
+function openSlip(id){
+  const e=J.find(x=>x[0]===id);
+  state.editing=id;
+  state.draft={date:e[1],desc:e[2],lines:e[3].map(l=>[...l])};
+  go("slip",true);
+}
+function renderSlip(){
+  if(!state.draft)state.draft={date:"2026-11-30",desc:"",lines:[["D","","","対象外",0],["C","","","対象外",0]]};
+  const d=state.draft;
+  const D=d.lines.filter(l=>l[0]==="D").reduce((s,l)=>s+l[4],0), C=d.lines.filter(l=>l[0]==="C").reduce((s,l)=>s+l[4],0);
+  const ok=D===C&&D>0&&d.lines.every(l=>l[1]);
+  const opts=(arr,v)=>arr.map(a=>`<option${a===v?" selected":""}>${a}</option>`).join("");
+  const col=s=>{
+    const idx=d.lines.map((l,i)=>i).filter(i=>d.lines[i][0]===s);
+    return `<div class="col ${s==="D"?"d":"c"}"><h4><b>${s==="D"?"借方":"貸方"}</b><span class="num" id="sum-${s}">${yen(s==="D"?D:C)}</span></h4>
+     <div class="lh"><span>科目</span><span>補助科目</span><span>税区分</span><span style="text-align:right">金額（税込）</span><span></span></div>
+     ${idx.map(i=>{const l=d.lines[i];return `<div class="ln">
+       <select data-i="${i}" data-k="1"><option value="">科目を選択…</option>${opts(ACC.map(a=>a[0]),l[1])}</select>
+       <input data-i="${i}" data-k="2" value="${l[2]}" placeholder="補助科目">
+       <select data-i="${i}" data-k="3">${opts(TAX,l[3])}</select>
+       <input class="num" data-i="${i}" data-k="4" value="${l[4]?l[4]:""}" placeholder="0">
+       ${idx.length>1?`<button class="x" data-del="${i}">×</button>`:"<span></span>"}</div>`}).join("")}
+     <button class="add" data-add="${s}">＋ 行を追加</button></div>`;
+  };
+  $("#page").innerHTML=`<h2>振替伝票${state.editing?` <span style="font-size:13px;font-weight:400;color:var(--sub)">（修正：No.${state.editing}）</span>`:""}</h2>
+  <div class="card slip">
+    <div class="meta"><div><label>取引日</label><input type="date" id="s-date" value="${d.date}"></div>
+      <div><label>摘要</label><input id="s-desc" value="${d.desc}"></div>
+      <div><label>伝票番号</label><input value="${state.editing||"自動採番"}" disabled></div></div>
+    <div class="grid">${col("D")}${col("C")}</div>
+    <div class="foot"><span class="st" id="s-st"></span>
+      <button id="s-cancel">${state.editing?"修正をやめる":"クリア"}</button>
+      ${state.editing?`<button class="danger" id="s-del">削除</button>`:""}
+      ${state.editing?"":`<button id="s-next">登録して続けて入力</button>`}
+      <button class="primary" id="s-save">${state.editing?"修正を保存":"登録"}</button></div>
+  </div>`;
+  const status=()=>{
+    const D2=d.lines.filter(l=>l[0]==="D").reduce((s,l)=>s+l[4],0), C2=d.lines.filter(l=>l[0]==="C").reduce((s,l)=>s+l[4],0);
+    const ok2=D2===C2&&D2>0&&d.lines.every(l=>l[1]);
+    $("#s-st").innerHTML=D2===C2?`<span class="okc">✓ 貸借一致</span>（${yen(D2)}円）`:`<span class="ngc">✗ 差額 ${yen(Math.abs(D2-C2))}円</span>`;
+    $("#sum-D").textContent=yen(D2);$("#sum-C").textContent=yen(C2);
+    $("#s-save").disabled=!ok2;if($("#s-next"))$("#s-next").disabled=!ok2;
+  };
+  status();
+  $("#s-date").onchange=e=>d.date=e.target.value;
+  $("#s-desc").oninput=e=>d.desc=e.target.value;
+  document.querySelectorAll("[data-i]").forEach(el=>el.addEventListener("input",()=>{
+    const i=+el.dataset.i,k=+el.dataset.k;
+    d.lines[i][k]=k===4?(Number(el.value.replace(/[^\d]/g,""))||0):el.value;status();}));
+  document.querySelectorAll("[data-del]").forEach(b=>b.onclick=()=>{d.lines.splice(+b.dataset.del,1);renderSlip()});
+  document.querySelectorAll("[data-add]").forEach(b=>b.onclick=()=>{d.lines.push([b.dataset.add,"","","対象外",0]);renderSlip()});
+  $("#s-cancel").onclick=()=>{state.draft=null;if(state.editing){state.editing=null;go("journal")}else renderSlip()};
+  if($("#s-del"))$("#s-del").onclick=()=>{if(confirm("この仕訳を削除します。よろしいですか?")){J=J.filter(e=>e[0]!==state.editing);state.editing=null;state.draft=null;toast("削除しました");go("journal")}};
+  const commit=next=>{
+    if(state.editing){const e=J.find(x=>x[0]===state.editing);e[1]=d.date;e[2]=d.desc;e[3]=d.lines;toast("修正を保存しました");state.editing=null;state.draft=null;go("journal")}
+    else{J.push([nextId++,d.date,d.desc||"（摘要なし）",d.lines,0]);toast("登録しました（未確定）");state.draft=next?{date:d.date,desc:"",lines:[["D","","","対象外",0],["C","","","対象外",0]]}:null;if(next)renderSlip();else go("journal")}
+  };
+  $("#s-save").onclick=()=>commit(false);
+  if($("#s-next"))$("#s-next").onclick=()=>commit(true);
+}
+
+/* ---------- 試算表 ---------- */
+function tbCalc(){
+  const to=state.tbTo+"-31"; // ダミー: 月末まで
+  const mv={}; ACC.forEach(a=>mv[a[0]]={dr:0,cr:0,m:{}});
+  J.filter(e=>e[1]<=to).forEach(e=>e[3].forEach(l=>{
+    const a=mv[l[1]]; if(!a)return;
+    if(l[0]==="D")a.dr+=l[4];else a.cr+=l[4];
+    const m=e[1].slice(0,7); a.m[m]=(a.m[m]||0)+(l[0]==="D"?l[4]:-l[4]);
+  }));
+  return mv;
+}
+function renderTb(){
+  const mv=tbCalc(); const months=["2026-09","2026-10","2026-11"].filter(m=>m<=state.tbTo);
+  const list=ACC.filter(a=>a[1]===state.tbType);
+  const cats=[...new Set(list.map(a=>a[2]))];
+  const open=n=>state.tbType==="BS"?(OPEN[n]||0):0;
+  const bal=n=>open(n)+mv[n].dr-mv[n].cr; // 借方+
+  const isCr=n=>{const c=ACC.find(a=>a[0]===n)[2];return c==="負債"||c==="純資産"||c==="収益"};
+  const show=(n,v)=>yen(isCr(n)?-v:v);
+  let body="",tot={};
+  cats.forEach(c=>{
+    body+=`<tr class="cat"><td colspan="${state.tbMonthly?months.length+3:6}">${c}</td></tr>`;
+    list.filter(a=>a[2]===c).forEach(a=>{
+      const n=a[0], b=bal(n);
+      if(state.tbMonthly){
+        body+=`<tr class="row"><td><span class="lk" data-acc="${n}">${n}</span></td><td class="num">${show(n,open(n))}</td>`+months.map(m=>`<td class="num">${show(n,mv[n].m[m]||0)}</td>`).join("")+`<td class="num"><b>${show(n,b)}</b></td></tr>`;
+      }else{
+        body+=`<tr class="row"><td><span class="lk" data-acc="${n}">${n}</span></td><td class="num">${show(n,open(n))}</td><td class="num">${yen(mv[n].dr)}</td><td class="num">${yen(mv[n].cr)}</td><td class="num"><b>${show(n,b)}</b></td><td></td></tr>`;
+      }
+      tot[c]=(tot[c]||0)+(isCr(n)?-b:b);
+    });
+    body+=`<tr class="tot"><td>${c} 合計</td><td></td>${state.tbMonthly?months.map(()=>"<td></td>").join("")+"<td class=num>"+yen(tot[c])+"</td>":"<td></td><td></td><td class=num>"+yen(tot[c])+"</td><td></td>"}</tr>`;
+  });
+  let profit="";
+  if(state.tbType==="PL"){
+    const rev=tot["収益"]||0, cost=(tot["原価"]||0)+(tot["販管費"]||0);
+    profit=`<div class="sum"><span>売上高 <b class="num">${yen(rev)}</b></span><span>費用 <b class="num">${yen(cost)}</b></span><span>当期利益 <b class="num" style="color:${rev-cost>=0?"var(--ok)":"var(--err)"}">${yen(rev-cost)}</b></span></div>`;
+  }
+  $("#page").innerHTML=`<h2>試算表</h2>
+  <div class="card filters">
+    <div><label>種類</label><div class="seg"><button class="${state.tbType==="BS"?"on":""}" data-t="BS">貸借対照表</button><button class="${state.tbType==="PL"?"on":""}" data-t="PL">損益計算書</button></div></div>
+    <div><label>集計月（〜まで）</label><select id="tb-to">${["2026-09","2026-10","2026-11"].map(m=>`<option value="${m}"${m===state.tbTo?" selected":""}>${m.replace("-","年")}月</option>`).join("")}</select></div>
+    <div><label>表示</label><div class="seg"><button class="${!state.tbMonthly?"on":""}" data-m="0">残高</button><button class="${state.tbMonthly?"on":""}" data-m="1">月次推移</button></div></div>
+    <span style="margin-left:auto;color:var(--sub);font-size:12px">科目名をクリックすると、その科目の仕訳帳を表示します</span>
+    <button>印刷 / PDF</button>
+  </div>
+  <div class="card"><table><thead><tr><th>勘定科目</th><th class="num">${state.tbType==="BS"?"前期繰越":"前期残高"}</th>${state.tbMonthly?months.map(m=>`<th class="num">${+m.slice(5)}月</th>`).join("")+'<th class="num">残高</th>':'<th class="num">借方</th><th class="num">貸方</th><th class="num">残高</th><th></th>'}</tr></thead><tbody>${body}</tbody></table>${profit}</div>`;
+  document.querySelectorAll("[data-t]").forEach(b=>b.onclick=()=>{state.tbType=b.dataset.t;renderTb()});
+  document.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>{state.tbMonthly=b.dataset.m==="1";renderTb()});
+  $("#tb-to").onchange=e=>{state.tbTo=e.target.value;renderTb()};
+  document.querySelectorAll(".lk[data-acc]").forEach(a=>a.onclick=()=>{state.acc=a.dataset.acc;state.st="";state.kw="";go("journal")});
+}
+
+function renderOther(){
+  const t=NAV.find(n=>n[0]===state.view);
+  $("#page").innerHTML=`<h2>${t?t[1]:""}</h2><div class="card" style="padding:40px;text-align:center;color:var(--sub)">このモックでは、仕訳帳・振替伝票・試算表だけを作っています。</div>`;
+}
+function render(){
+  renderNav();
+  ({journal:renderJournal,slip:renderSlip,tb:renderTb}[state.view]||renderOther)();
+}
+render();
+</script>
+</body>
+</html>
