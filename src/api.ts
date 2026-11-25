@@ -110,7 +110,7 @@ export type Evidence = {
   id: number;
   path: string;
   file_name: string;
-  status: "pending" | "processing" | "done" | "error" | "duplicate";
+  status: "pending" | "processing" | "done" | "error" | "duplicate" | "skipped";
   error: string | null;
   entry_id: number | null;
   created_at: string;
@@ -181,6 +181,34 @@ export type OpeningPreview = {
   credit_total: number;
   missing: MissingAccount[];
   existing: boolean;
+};
+/** 証憑から作った仕訳と、MFの仕訳(正解)との照合 */
+export type EvalAccountDiff = {
+  account: string;
+  answer_debit: number;
+  answer_credit: number;
+  produced_debit: number;
+  produced_credit: number;
+};
+export type EvalReport = {
+  from: string;
+  to: string;
+  answer_entries: number;
+  produced_entries: number;
+  answer_lines: number;
+  produced_lines: number;
+  matched_strict: number;
+  matched_loose: number;
+  tax_mismatches: number;
+  exact_entries: number;
+  missing: string[];
+  extra: string[];
+  account_diffs: EvalAccountDiff[];
+  touched_entries: number;
+  touched_lines: number;
+  touched_matched: number;
+  touched_missing: string[];
+  new_entries: string[];
 };
 /** MFの仕訳(仕訳帳のエクスポート)を取り込む前の確認 */
 export type MfJournalPreview = {
@@ -283,10 +311,14 @@ export const api = {
     invoke<OpeningPreview>("ics_opening_preview", { clientId, path, usePrevious }),
   importIcsOpening: (clientId: number, path: string, usePrevious: boolean, replace: boolean) =>
     invoke<OpeningImportResult>("import_ics_opening", { clientId, path, usePrevious, replace }),
-  mfJournalPreview: (clientId: number, path: string) =>
-    invoke<MfJournalPreview>("mf_journal_preview", { clientId, path }),
-  importMfJournal: (clientId: number, path: string) =>
-    invoke<MfJournalResult>("import_mf_journal", { clientId, path }),
+  mfJournalPreview: (clientId: number, path: string, until?: string) =>
+    invoke<MfJournalPreview>("mf_journal_preview", { clientId, path, until: until || null }),
+  importMfJournal: (clientId: number, path: string, until?: string) =>
+    invoke<MfJournalResult>("import_mf_journal", { clientId, path, until: until || null }),
+  getClientRules: (clientId: number) => invoke<string>("get_client_rules", { clientId }),
+  saveClientRules: (clientId: number, rules: string) => invoke<void>("save_client_rules", { clientId, rules }),
+  evaluateEvidenceRun: (clientId: number, path: string, from: string, to: string) =>
+    invoke<EvalReport>("evaluate_evidence_run", { clientId, path, from, to }),
   mfOpeningPreview: (clientId: number, path: string) =>
     invoke<MfOpeningPreview>("mf_opening_preview", { clientId, path }),
   importMfOpening: (clientId: number, path: string) =>
@@ -317,6 +349,8 @@ export const api = {
 
   listEvidences: (clientId: number) => invoke<Evidence[]>("list_evidences", { clientId }),
   retryEvidence: (clientId: number, id: number) => invoke<void>("retry_evidence", { clientId, id }),
+  /** この証憑から作った未確定の仕訳を消して、処理待ちに戻す(消した仕訳の数を返す) */
+  reprocessEvidence: (clientId: number, id: number) => invoke<number>("reprocess_evidence", { clientId, id }),
   scanNow: () => invoke<void>("scan_now"),
 
   dashboardOverview: (monthFrom: string, monthTo: string) =>

@@ -25,6 +25,8 @@ export default function MfTab({ client, entries, onChanged }: Props) {
   const range = entries.filter((e) => e.date >= from && e.date <= to && !e.source.startsWith("ics") && e.source !== "mf");
   const imported = entries.filter((e) => e.source === "mf").length;
   const [importResult, setImportResult] = useState<MfJournalResult | null>(null);
+  // 取り込む日付の上限(空欄=すべて)。テスト用の顧問先で、途中の月までを取り込むときに使う
+  const [until, setUntil] = useState("");
   const confirmed = range.filter((e) => e.confirmed).length;
   const unconfirmed = range.length - confirmed;
 
@@ -56,7 +58,7 @@ export default function MfTab({ client, entries, onChanged }: Props) {
     if (!path || Array.isArray(path)) return;
     setBusy(true);
     try {
-      const p = await api.mfJournalPreview(client.id, path);
+      const p = await api.mfJournalPreview(client.id, path, until);
       const lines = [
         `${p.entries}件の仕訳(${p.rows}行)を、確定済みで取り込みます。`,
         `期間: ${p.date_from} 〜 ${p.date_to}`,
@@ -70,7 +72,7 @@ export default function MfTab({ client, entries, onChanged }: Props) {
       ].filter(Boolean);
       const ok = await ask(lines.join("\n"), { title: "MFの仕訳を取り込む", kind: "warning" });
       if (!ok) return;
-      const r = await api.importMfJournal(client.id, path);
+      const r = await api.importMfJournal(client.id, path, until);
       setImportResult(r);
       setMsg({ ok: true, text: `${r.entries}件の仕訳を取り込みました(${r.rows}行)。` });
       await onChanged();
@@ -108,7 +110,12 @@ export default function MfTab({ client, entries, onChanged }: Props) {
         MFにすでに入力してある仕訳を、Lumoraに取り込みます(MFの「仕訳帳」→「エクスポート」のCSV)。確定済みで取り込み、MFへの出力の対象にはしません。
         先に、「開始残高」タブで、MFの開始残高を取り込んでおいてください。
       </p>
-      <button onClick={importJournal} disabled={busy}>MFの仕訳CSVから取り込む…</button>
+      <div className="row" style={{ alignItems: "center" }}>
+        <button onClick={importJournal} disabled={busy}>MFの仕訳CSVから取り込む…</button>
+        <span>この日付まで</span>
+        <input type="date" value={until} onChange={(e) => setUntil(e.target.value)} />
+        <span className="sub">(空欄ならすべて。テスト用の顧問先で、途中の月までを取り込むときに指定します)</span>
+      </div>
       {imported > 0 && <span className="sub" style={{ marginLeft: 10 }}>取込済みのMF仕訳: {imported}件(取り込み直すと置き換わります)</span>}
       {importResult && (
         <ul className="sub">

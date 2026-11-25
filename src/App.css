@@ -75,7 +75,7 @@ pre.answer { white-space: pre-wrap; background: #f0f4f8; padding: 12px; border-r
 .badge.warn { background: #fde68a; color: #92400e; }
 .badge.st-done { background: #d1fae5; color: #065f46; }
 .badge.st-error { background: #fecaca; color: #991b1b; }
-.badge.st-duplicate { background: #e5e7eb; }
+.badge.st-duplicate, .badge.st-skipped { background: #e5e7eb; }
 .badge.st-pending, .badge.st-processing { background: #fef3c7; color: #92400e; }
 
 .chart { display: flex; gap: 6px; height: 170px; align-items: flex-end; padding: 8px 0; }

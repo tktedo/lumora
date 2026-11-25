@@ -57,27 +57,29 @@ pub struct ImportResult {
     pub warnings: Vec<String>,
 }
 
-struct RawLine {
-    side: &'static str,
-    account: String,
-    sub: Option<String>,
-    amount: i64,
-    tax_name: String,
-    invoice: String,
-    tax_amount: i64,
+pub(crate) struct RawLine {
+    pub(crate) side: &'static str,
+    pub(crate) account: String,
+    pub(crate) sub: Option<String>,
+    pub(crate) amount: i64,
+    pub(crate) tax_name: String,
+    pub(crate) invoice: String,
+    pub(crate) tax_amount: i64,
 }
 
-struct RawEntry {
-    date: String,
-    descs: Vec<String>,
-    closing: bool,
-    lines: Vec<RawLine>,
+pub(crate) struct RawEntry {
+    /// CSVの行数(取引Noが同じ行の数)
+    pub(crate) rows: usize,
+    pub(crate) date: String,
+    pub(crate) descs: Vec<String>,
+    pub(crate) closing: bool,
+    pub(crate) lines: Vec<RawLine>,
 }
 
-struct Parsed {
-    entries: Vec<RawEntry>,
-    rows: usize,
-    skipped_opening_rows: usize,
+pub(crate) struct Parsed {
+    pub(crate) entries: Vec<RawEntry>,
+    pub(crate) rows: usize,
+    pub(crate) skipped_opening_rows: usize,
 }
 
 /// 列名から位置を引く
@@ -106,7 +108,7 @@ fn parse_date(s: &str) -> Result<String, String> {
     Ok(format!("{y:04}-{m:02}-{d:02}"))
 }
 
-fn parse(text: &str) -> Result<Parsed, String> {
+pub(crate) fn parse(text: &str) -> Result<Parsed, String> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header = lines.next().ok_or("ファイルが空です")?;
     let h = split_csv(header);
@@ -142,6 +144,7 @@ fn parse(text: &str) -> Result<Parsed, String> {
             current = Some((
                 no,
                 RawEntry {
+                    rows: 0,
                     date: parse_date(cols.get(&r, "取引日"))?,
                     descs: Vec::new(),
                     closing: false,
@@ -150,6 +153,7 @@ fn parse(text: &str) -> Result<Parsed, String> {
             ));
         }
         let (_, e) = current.as_mut().unwrap();
+        e.rows += 1;
         out.rows += 1;
         let desc = cols.get(&r, "摘要");
         if !desc.is_empty() && !e.descs.iter().any(|d| d == desc) {
@@ -184,7 +188,7 @@ fn parse(text: &str) -> Result<Parsed, String> {
 }
 
 /// MFの税区分名(正式名称・略称)を、Lumoraの税区分に変換する。戻り値は (税区分, 税率, 変換できたか)
-fn map_tax(name: &str, side: &str) -> (&'static str, i64, bool) {
+pub(crate) fn map_tax(name: &str, side: &str) -> (&'static str, i64, bool) {
     let n = name.trim();
     if n.is_empty() || n == "不明" {
         return ("out_of_scope", 0, true);
@@ -239,6 +243,18 @@ enum Resolution {
     Rename(i64, String),
     /// 作る(分類)
     Create(&'static str),
+}
+
+/// 「この日付まで」の指定があれば、それより後の仕訳を除く(空なら、すべて)
+fn limit_until(mut parsed: Parsed, until: Option<&str>) -> Result<Parsed, String> {
+    if let Some(u) = until.map(|u| u.trim()).filter(|u| !u.is_empty()) {
+        parsed.entries.retain(|e| e.date.as_str() <= u);
+        parsed.rows = parsed.entries.iter().map(|e| e.rows).sum();
+        if parsed.entries.is_empty() {
+            return Err(format!("{u} までの仕訳がありません"));
+        }
+    }
+    Ok(parsed)
 }
 
 fn resolve_accounts(db: &Db, parsed: &Parsed) -> Result<Vec<(String, Resolution)>, String> {
@@ -323,8 +339,8 @@ fn existing_count(db: &Db) -> Result<usize, String> {
     Ok(n as usize)
 }
 
-pub fn preview(db: &Db, text: &str) -> Result<Preview, String> {
-    let parsed = parse(text)?;
+pub fn preview(db: &Db, text: &str, until: Option<&str>) -> Result<Preview, String> {
+    let parsed = limit_until(parse(text)?, until)?;
     let resolution = resolve_accounts(db, &parsed)?;
     let accounts = db.accounts().map_err(|e| e.to_string())?;
     let subs = db.sub_accounts().map_err(|e| e.to_string())?;
@@ -375,18 +391,18 @@ pub fn preview(db: &Db, text: &str) -> Result<Preview, String> {
     Ok(p)
 }
 
-pub fn import(db: &Db, text: &str) -> Result<ImportResult, String> {
+pub fn import(db: &Db, text: &str, until: Option<&str>) -> Result<ImportResult, String> {
     // 1件ごとのディスクへの書き込みの待ちが、取込を遅くする(1,500件で1分以上)。
     // 取込の間だけ待たないようにして、終わったら元に戻す(取込は、やり直せる)
     let previous: i64 = db.conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap_or(2);
     let _ = db.conn.execute_batch("PRAGMA synchronous = OFF");
-    let result = import_inner(db, text);
+    let result = import_inner(db, text, until);
     let _ = db.conn.execute_batch(&format!("PRAGMA synchronous = {previous}"));
     result
 }
 
-fn import_inner(db: &Db, text: &str) -> Result<ImportResult, String> {
-    let parsed = parse(text)?;
+fn import_inner(db: &Db, text: &str, until: Option<&str>) -> Result<ImportResult, String> {
+    let parsed = limit_until(parse(text)?, until)?;
     let s = |e: rusqlite::Error| e.to_string();
     let mut result = ImportResult {
         rows: parsed.rows,
@@ -537,12 +553,12 @@ fn read(path: &str) -> Result<String, String> {
     Ok(decode_text(&bytes))
 }
 
-pub fn preview_file(db: &Db, path: &str) -> Result<Preview, String> {
-    preview(db, &read(path)?)
+pub fn preview_file(db: &Db, path: &str, until: Option<&str>) -> Result<Preview, String> {
+    preview(db, &read(path)?, until)
 }
 
-pub fn import_file(db: &Db, path: &str) -> Result<ImportResult, String> {
-    import(db, &read(path)?)
+pub fn import_file(db: &Db, path: &str, until: Option<&str>) -> Result<ImportResult, String> {
+    import(db, &read(path)?, until)
 }
 
 #[cfg(test)]
@@ -593,14 +609,14 @@ mod tests {
             // 決算整理
             "4,2027/05/31,減価償却費,,,,対象外,,50,0,減価償却累計額,,,,対象外,,50,0,償却,,,,1,,,,",
         ]);
-        let p = preview(&db, &text).unwrap();
+        let p = preview(&db, &text, None).unwrap();
         assert_eq!((p.entries, p.rows, p.skipped_opening_rows), (3, 4, 1));
         assert_eq!((p.date_from.as_str(), p.date_to.as_str()), ("2026-10-31", "2027-05-31"));
         assert_eq!(p.new_accounts, vec!["食材仕入高(当期仕入高)".to_string()], "標準にない科目だけ");
         assert_eq!(p.new_subs, 3, "楽天グループ㈱・宿泊・楽天手数料(小口現金のような初期の補助科目は除く)");
         assert!(p.unknown_tax.is_empty());
 
-        let r = import(&db, &text).unwrap();
+        let r = import(&db, &text, None).unwrap();
         assert_eq!((r.entries, r.skipped, r.created_accounts), (3, 0, 1), "{:?}", r.skipped_reasons);
         let list: Vec<_> = db.entries().unwrap().into_iter().filter(|e| e.source == "mf").collect();
         assert_eq!(list.len(), 3);
@@ -630,7 +646,7 @@ mod tests {
         assert!(dep.closing, "決算整理仕訳");
 
         // 取り込み直すと置き換わり、増えない
-        let again = import(&db, &text).unwrap();
+        let again = import(&db, &text, None).unwrap();
         assert_eq!((again.replaced, again.entries, again.created_accounts), (3, 3, 0));
         assert_eq!(db.entries().unwrap().into_iter().filter(|e| e.source == "mf").count(), 3);
     }
@@ -643,9 +659,9 @@ mod tests {
             // 同じ科目が借方と貸方にあるので、検証で、取り込めない
             "2,2026/10/02,現金,,,,対象外,,5,0,現金,,,,対象外,,5,0,不正,,,,,,,,",
         ]);
-        let p = preview(&db, &text).unwrap();
+        let p = preview(&db, &text, None).unwrap();
         assert_eq!(p.renamed_accounts, vec!["備品・消耗品費 → 備品消耗品費".to_string()]);
-        let r = import(&db, &text).unwrap();
+        let r = import(&db, &text, None).unwrap();
         assert_eq!((r.entries, r.skipped, r.renamed_accounts), (1, 1, 1));
         assert!(r.skipped_reasons[0].contains("不正"), "{:?}", r.skipped_reasons);
         assert!(db.accounts().unwrap().iter().any(|a| a.name == "備品消耗品費"));
@@ -653,10 +669,27 @@ mod tests {
     }
 
     #[test]
+    fn until_date_limits_the_import() {
+        let db = temp_db("until");
+        let text = csv(&[
+            "2,2026/09/30,現金,,,,対象外,,100,0,売上高,,,,課税売上 10%,,100,10,九月,,,,,,,,",
+            "3,2026/10/31,現金,,,,対象外,,200,0,売上高,,,,課税売上 10%,,200,20,十月,,,,,,,,",
+        ]);
+        let p = preview(&db, &text, Some("2026-09-30")).unwrap();
+        assert_eq!((p.entries, p.rows, p.date_to.as_str()), (1, 1, "2026-09-30"));
+        let r = import(&db, &text, Some("2026-09-30")).unwrap();
+        assert_eq!(r.entries, 1);
+        assert_eq!(db.entries().unwrap().into_iter().filter(|e| e.source == "mf").count(), 1);
+        assert!(preview(&db, &text, Some("2026-05-31")).is_err(), "その日付までの仕訳がなければ、エラー");
+        // 空欄なら、すべて取り込む
+        assert_eq!(preview(&db, &text, Some("")).unwrap().entries, 2);
+    }
+
+    #[test]
     fn wrong_format_is_rejected() {
         let db = temp_db("format");
-        assert!(preview(&db, "a,b,c\n1,2,3\n").is_err());
-        assert!(import(&db, &csv(&[])).is_err());
+        assert!(preview(&db, "a,b,c\n1,2,3\n", None).is_err());
+        assert!(import(&db, &csv(&[]), None).is_err());
     }
 
     /// 環境変数 MF_OPENING_CSV(開始残高)と MF_JOURNAL_CSV(仕訳帳)に、MFのエクスポートを指定すると、通しで確認する
@@ -674,10 +707,10 @@ mod tests {
             period_to: "2027-05-31".into(),
         };
         crate::mf_opening::import_file(&db, &client, &opening).unwrap();
-        let p = preview_file(&db, &journal).unwrap();
+        let p = preview_file(&db, &journal, None).unwrap();
         println!("preview: {p:?}");
         assert!(p.new_accounts.iter().all(|a| !a.starts_with("原材料")), "開始残高で作った科目は、そのまま使う");
-        let r = import_file(&db, &journal).unwrap();
+        let r = import_file(&db, &journal, None).unwrap();
         println!("import: entries={} rows={} skipped={} created_accounts={} renamed={} created_subs={} unknown_tax={:?}",
             r.entries, r.rows, r.skipped, r.created_accounts, r.renamed_accounts, r.created_subs, r.unknown_tax);
         for reason in &r.skipped_reasons {

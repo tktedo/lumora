@@ -1,4 +1,6 @@
 mod db;
+mod engine;
+mod evaluate;
 mod ics;
 mod mf;
 mod mf_journal;
@@ -239,6 +241,12 @@ async fn list_evidences(state: State<'_, AppState>, client_id: i64) -> Result<Ve
     state.open_db(client_id)?.evidences().map_err(|e| e.to_string())
 }
 
+/// 証憑を、もう一度処理する(この証憑から作った未確定の仕訳を消して、処理待ちに戻す)。消した仕訳の数を返す
+#[tauri::command]
+async fn reprocess_evidence(state: State<'_, AppState>, client_id: i64, id: i64) -> Result<usize, String> {
+    state.open_db(client_id)?.reprocess_evidence(id).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn retry_evidence(state: State<'_, AppState>, client_id: i64, id: i64) -> Result<(), String> {
     state.open_db(client_id)?.retry_evidence(id).map_err(|e| e.to_string())
@@ -428,8 +436,9 @@ async fn mf_journal_preview(
     state: State<'_, AppState>,
     client_id: i64,
     path: String,
+    until: Option<String>,
 ) -> Result<mf_journal::Preview, String> {
-    mf_journal::preview_file(&state.open_db(client_id)?, &path)
+    mf_journal::preview_file(&state.open_db(client_id)?, &path, until.as_deref())
 }
 
 /// MFの仕訳(仕訳帳のエクスポートCSV)を取り込む(確定済み。前回の取込分は置き換える)
@@ -438,8 +447,32 @@ async fn import_mf_journal(
     state: State<'_, AppState>,
     client_id: i64,
     path: String,
+    until: Option<String>,
 ) -> Result<mf_journal::ImportResult, String> {
-    mf_journal::import_file(&state.open_db(client_id)?, &path)
+    mf_journal::import_file(&state.open_db(client_id)?, &path, until.as_deref())
+}
+
+/// 証憑から作った仕訳を、MFの仕訳(正解)と照合する(一致率と、違いの一覧)
+#[tauri::command]
+async fn evaluate_evidence_run(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+    from: String,
+    to: String,
+) -> Result<evaluate::EvalReport, String> {
+    evaluate::evaluate_file(&state.open_db(client_id)?, &path, &from, &to)
+}
+
+/// この顧問先に固有の処理ルール(証憑から仕訳を作るときに、Claudeへ渡す文章)
+#[tauri::command]
+async fn get_client_rules(state: State<'_, AppState>, client_id: i64) -> Result<String, String> {
+    state.open_db(client_id)?.client_rules().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_client_rules(state: State<'_, AppState>, client_id: i64, rules: String) -> Result<(), String> {
+    state.open_db(client_id)?.save_client_rules(rules.trim()).map_err(|e| e.to_string())
 }
 
 /// MFの開始残高CSVを取り込む前に、内容(作る科目・補助科目の数、貸借の合計)を確認する
@@ -758,6 +791,9 @@ pub fn run() {
             ics_opening_preview,
             import_ics_opening,
             save_opening,
+            evaluate_evidence_run,
+            get_client_rules,
+            save_client_rules,
             mf_journal_preview,
             import_mf_journal,
             mf_opening_preview,
@@ -770,6 +806,7 @@ pub fn run() {
             monthly_summary,
             list_evidences,
             retry_evidence,
+            reprocess_evidence,
             scan_now,
             dashboard_overview,
             processor_status,

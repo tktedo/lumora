@@ -1458,6 +1458,26 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// この顧問先に固有の処理ルール(証憑から仕訳を作るときに、Claudeへ渡す文章)
+    pub fn client_rules(&self) -> rusqlite::Result<String> {
+        self.conn
+            .execute_batch("CREATE TABLE IF NOT EXISTS client_rules (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL DEFAULT '')")?;
+        Ok(self
+            .conn
+            .query_row("SELECT body FROM client_rules WHERE id = 1", [], |r| r.get::<_, String>(0))
+            .unwrap_or_default())
+    }
+
+    pub fn save_client_rules(&self, body: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute_batch("CREATE TABLE IF NOT EXISTS client_rules (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL DEFAULT '')")?;
+        self.conn.execute(
+            "INSERT INTO client_rules (id, body) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET body = excluded.body",
+            params![body],
+        )?;
+        Ok(())
+    }
+
     pub fn set_evidence_status(
         &self,
         id: i64,
@@ -1466,7 +1486,7 @@ impl Db {
         error: Option<&str>,
         entry_id: Option<i64>,
     ) -> rusqlite::Result<()> {
-        let finished = matches!(status, "done" | "error" | "duplicate");
+        let finished = matches!(status, "done" | "error" | "duplicate" | "skipped");
         self.conn.execute(
             "UPDATE evidences
                 SET status = ?2,
@@ -1478,6 +1498,21 @@ impl Db {
             params![id, status, sha256, error, entry_id, finished],
         )?;
         Ok(())
+    }
+
+    /// 証憑を、もう一度処理する(精度を試すとき・ルールを直したあとに使う)。
+    /// この証憑から作った「未確定」の仕訳を消して、処理待ちに戻す。確定済みの仕訳は、残す。消した仕訳の数を返す
+    pub fn reprocess_evidence(&self, id: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "DELETE FROM entry_lines WHERE entry_id IN (SELECT id FROM entries WHERE evidence_id = ?1 AND confirmed = 0)",
+            params![id],
+        )?;
+        let n = self.conn.execute("DELETE FROM entries WHERE evidence_id = ?1 AND confirmed = 0", params![id])?;
+        self.conn.execute(
+            "UPDATE evidences SET status = 'pending', error = NULL, entry_id = NULL, processed_at = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(n)
     }
 
     pub fn retry_evidence(&self, id: i64) -> rusqlite::Result<()> {
@@ -1553,6 +1588,29 @@ mod tests {
         assert_eq!(d("2026-08-01", 260_000, 23_636, None), 23_636);
         // 手で税額を指定した行(自動計算の税額と違う)は、指定した税額に割合を掛ける
         assert_eq!(d("2026-08-01", 260_000, 20_000, Some("unregistered")), 16_000);
+    }
+
+    #[test]
+    fn reprocess_evidence_deletes_only_unconfirmed_entries() {
+        let db = Db::open(&temp_path("reprocess")).unwrap();
+        let ev = db.insert_evidence("C:\\x\\a.pdf", "a.pdf").unwrap();
+        let other = db.insert_evidence("C:\\x\\b.pdf", "b.pdf").unwrap();
+        let add = |evidence: i64, amount: i64| {
+            let e = NewEntry::simple("2026-10-01", "t", (acc(&db, "通信費"), None), (acc(&db, "現金"), None), amount, "out_of_scope", 0, None, None);
+            db.add_entry(&e, "evidence", Some(evidence), false, None, None).unwrap()
+        };
+        let a1 = add(ev, 100);
+        let a2 = add(ev, 200);
+        let b1 = add(other, 300);
+        db.confirm_entries(&[a2]).unwrap(); // 確定済みは残す
+        db.set_evidence_status(ev, "done", Some("h"), None, Some(a1)).unwrap();
+        let n = db.reprocess_evidence(ev).unwrap();
+        assert_eq!(n, 1, "未確定の1本だけ消える");
+        let ids: Vec<i64> = db.entries().unwrap().iter().map(|e| e.id).collect();
+        assert!(!ids.contains(&a1) && ids.contains(&a2) && ids.contains(&b1));
+        let status: String = db.conn.query_row("SELECT status FROM evidences WHERE id = ?1", params![ev], |r| r.get(0)).unwrap();
+        assert_eq!(status, "pending");
+        assert!(db.pending_evidences().unwrap().iter().any(|(id, _, _)| *id == ev));
     }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
