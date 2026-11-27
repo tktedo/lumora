@@ -221,16 +221,34 @@ pub(crate) fn opening_date(client: &Client) -> Result<String, String> {
 }
 
 impl Db {
-    pub fn has_opening(&self) -> rusqlite::Result<bool> {
-        let n: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM entries WHERE source = ?1", params![SOURCE], |r| r.get(0))?;
+    /// その日付(期首日の前日)の開始残高がすでにあるか。開始残高は、会計期間ごとに1本
+    pub fn has_opening(&self, date: &str) -> rusqlite::Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM entries WHERE source = ?1 AND date = ?2",
+            params![SOURCE, date],
+            |r| r.get(0),
+        )?;
         Ok(n > 0)
+    }
+
+    /// その日付の開始残高だけを消す(ほかの期の開始残高は残す)
+    pub(crate) fn delete_opening(&self, date: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM entry_lines WHERE entry_id IN (SELECT id FROM entries WHERE source = ?1 AND date = ?2)",
+                params![SOURCE, date],
+            )
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute("DELETE FROM entries WHERE source = ?1 AND date = ?2", params![SOURCE, date])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
 pub fn preview(db: &Db, client: &Client, text: &str, use_previous: bool) -> Result<OpeningPreview, String> {
     let date = opening_date(client)?;
+    let existing = db.has_opening(&date).map_err(|e| e.to_string())?;
     let built = build(db, text, use_previous)?;
     let sum = |side: &str| built.lines.iter().filter(|l| l.2 == side).map(|l| l.3).sum::<i64>();
     Ok(OpeningPreview {
@@ -248,7 +266,7 @@ pub fn preview(db: &Db, client: &Client, text: &str, use_previous: bool) -> Resu
         debit_total: sum("debit"),
         credit_total: sum("credit"),
         missing: built.missing,
-        existing: db.has_opening().map_err(|e| e.to_string())?,
+        existing,
     })
 }
 
@@ -264,7 +282,7 @@ pub fn import(db: &Db, client: &Client, text: &str, use_previous: bool, replace:
     if built.lines.is_empty() {
         return Err("残高のある科目が見つかりませんでした".into());
     }
-    let existing = db.has_opening().map_err(|e| e.to_string())?;
+    let existing = db.has_opening(&date).map_err(|e| e.to_string())?;
     if existing && !replace {
         return Err("すでに開始残高を取り込んでいます。「置き換える」を選んでください".into());
     }
@@ -293,13 +311,7 @@ pub fn import(db: &Db, client: &Client, text: &str, use_previous: bool, replace:
         return Err(format!("借方合計({total})と貸方合計({credit})が一致しません。試算表の範囲や「使う残高」の選択を確認してください"));
     }
     if replace {
-        db.conn
-            .execute(
-                "DELETE FROM entry_lines WHERE entry_id IN (SELECT id FROM entries WHERE source = ?1)",
-                params![SOURCE],
-            )
-            .map_err(|e| e.to_string())?;
-        db.conn.execute("DELETE FROM entries WHERE source = ?1", params![SOURCE]).map_err(|e| e.to_string())?;
+        db.delete_opening(&entry.date)?;
     }
     let id = db.add_entry(&entry, SOURCE, None, false, None, Some("ICSの試算表から取り込んだ開始残高"))?;
     db.confirm_entries(&[id]).map_err(|e| e.to_string())?;
@@ -350,19 +362,13 @@ pub fn save(db: &Db, client: &Client, inputs: &[OpeningInput]) -> Result<Opening
     if total != credit {
         return Err(format!("借方合計({total})と貸方合計({credit})が一致していません"));
     }
-    let existing = db.has_opening().map_err(|e| e.to_string())?;
+    let existing = db.has_opening(&date).map_err(|e| e.to_string())?;
     let count = lines.len();
     let entry = NewEntry { date, description: "開始残高".into(), lines };
     // 先に検証だけ通す(失敗したときに、元の開始残高を消さないため)
     db.validate_entry(&entry)?;
     if existing {
-        db.conn
-            .execute(
-                "DELETE FROM entry_lines WHERE entry_id IN (SELECT id FROM entries WHERE source = ?1)",
-                params![SOURCE],
-            )
-            .map_err(|e| e.to_string())?;
-        db.conn.execute("DELETE FROM entries WHERE source = ?1", params![SOURCE]).map_err(|e| e.to_string())?;
+        db.delete_opening(&entry.date)?;
     }
     let id = db.add_entry(&entry, SOURCE, None, false, None, Some("画面から入力した開始残高"))?;
     db.confirm_entries(&[id]).map_err(|e| e.to_string())?;

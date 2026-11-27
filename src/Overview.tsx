@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Client, type Entry, type Evidence, type MonthRow, type PeriodTotals } from "./api";
-import { fiscalRange, monthRange, monthsInRange, sideText, yen } from "./util";
+import { clientMonth, clientPeriod, monthsInRange, sideText, yen } from "./util";
 
 type Props = {
   client: Client;
@@ -15,36 +15,13 @@ type Props = {
 
 const ZERO: PeriodTotals = { revenue: 0, expense: 0 };
 
-export default function Overview({ client, entries, evidences, version, onReload, onGoEvidence, onClientUpdated, onEdit }: Props) {
-  const [pFrom, setPFrom] = useState(client.period_from);
-  const [pTo, setPTo] = useState(client.period_to);
-  const [pMsg, setPMsg] = useState("");
-  useEffect(() => {
-    setPFrom(client.period_from);
-    setPTo(client.period_to);
-  }, [client.period_from, client.period_to]);
-  const savePeriod = async () => {
-    setPMsg("");
-    try {
-      await api.updateClient(client.id, {
-        name: client.name,
-        kind: client.kind,
-        fiscal_end_month: client.fiscal_end_month,
-        evidence_dir: client.evidence_dir,
-        period_from: pFrom,
-        period_to: pTo,
-      });
-      await onClientUpdated();
-      setPMsg("会計期間を保存しました");
-    } catch (e) {
-      setPMsg(String(e));
-    }
-  };
-  const month = monthRange();
-  const fy = fiscalRange(client.fiscal_end_month);
+export default function Overview({ client, entries, evidences, version, onReload, onGoEvidence, onEdit }: Props) {
+  const month = clientMonth(client);
+  const fy = clientPeriod(client);
   const [monthTotals, setMonthTotals] = useState<PeriodTotals>(ZERO);
   const [fyTotals, setFyTotals] = useState<PeriodTotals>(ZERO);
   const [monthly, setMonthly] = useState<MonthRow[]>([]);
+  const [priorMonthly, setPriorMonthly] = useState<MonthRow[]>([]);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -53,7 +30,9 @@ export default function Overview({ client, entries, evidences, version, onReload
       api.periodTotals(client.id, fy.from, fy.to),
       api.monthlySummary(client.id, fy.from, fy.to),
     ])
-      .then(([m, f, s]) => {
+      .then(async ([m, f, s]) => {
+        const p = await api.priorYearMonthly(client.id, fy.from, fy.to).catch(() => [] as MonthRow[]);
+        setPriorMonthly(p);
         setMonthTotals(m);
         setFyTotals(f);
         setMonthly(s);
@@ -68,7 +47,8 @@ export default function Overview({ client, entries, evidences, version, onReload
 
   const months = monthsInRange(fy.from, fy.to);
   const byMonth = new Map(monthly.map((m) => [m.month, m]));
-  const maxVal = Math.max(1, ...monthly.map((m) => Math.max(m.revenue, m.expense)));
+  const byPrior = new Map(priorMonthly.map((m) => [m.month, m]));
+  const maxVal = Math.max(1, ...monthly.map((m) => Math.max(m.revenue, m.expense)), ...priorMonthly.map((m) => m.revenue));
 
   const Totals = ({ title, t }: { title: string; t: PeriodTotals }) => (
     <div className="card wide">
@@ -104,9 +84,13 @@ export default function Overview({ client, entries, evidences, version, onReload
       <div className="chart">
         {months.map((m) => {
           const row = byMonth.get(m);
+          const pr = byPrior.get(m);
           return (
             <div key={m} className="chart-col">
               <div className="bars">
+                {priorMonthly.length > 0 && (
+                  <div className="bar prev" style={{ height: `${((pr?.revenue ?? 0) / maxVal) * 100}%` }} title={`前年の収益 ${yen(pr?.revenue ?? 0)}`} />
+                )}
                 <div className="bar rev" style={{ height: `${((row?.revenue ?? 0) / maxVal) * 100}%` }} title={`収益 ${yen(row?.revenue ?? 0)}`} />
                 <div className="bar exp" style={{ height: `${((row?.expense ?? 0) / maxVal) * 100}%` }} title={`費用 ${yen(row?.expense ?? 0)}`} />
               </div>
@@ -115,18 +99,25 @@ export default function Overview({ client, entries, evidences, version, onReload
           );
         })}
       </div>
-      <div className="sub"><span className="dot rev" /> 収益 <span className="dot exp" /> 費用</div>
-
-      <h3>会計期間(仕訳を入力できる期間)</h3>
-      <div className="row" style={{ alignItems: "center" }}>
-        <input type="date" value={pFrom} onChange={(e) => setPFrom(e.target.value)} />
-        <span>〜</span>
-        <input type="date" value={pTo} onChange={(e) => setPTo(e.target.value)} />
-        <button onClick={() => { setPFrom(fy.from); setPTo(fy.to); }}>今期にセット</button>
-        <button className="primary" style={{ margin: 0, padding: "4px 14px" }} onClick={savePeriod}>保存</button>
-      </div>
-      <div className="sub">この期間の外の日付は、手入力でも証憑からの自動仕訳でも登録できません(自動仕訳は「エラー」になります)。開始残高を入れる場合は、開始日を期首より前にしてください。</div>
-      {pMsg && <div className={pMsg.includes("保存しました") ? "ok" : "error"}>{pMsg}</div>}
+      <div className="sub"><span className="dot rev" /> 収益 <span className="dot exp" /> 費用{priorMonthly.length > 0 && <> <span className="dot prev" /> 前年同月の収益</>}</div>
+      {priorMonthly.length > 0 && (
+        <table style={{ marginTop: 8 }}>
+          <thead><tr><th>月</th><th className="num">収益</th><th className="num">前年同月</th><th className="num">増減</th><th className="num">費用</th><th className="num">前年同月</th><th className="num">増減</th></tr></thead>
+          <tbody>
+            {months.map((m) => {
+              const r = byMonth.get(m), p = byPrior.get(m);
+              const [rv, pv, ex, pe] = [r?.revenue ?? 0, p?.revenue ?? 0, r?.expense ?? 0, p?.expense ?? 0];
+              return (
+                <tr key={m}>
+                  <td>{Number(m.slice(5))}月</td>
+                  <td className="num">{yen(rv)}</td><td className="num">{yen(pv)}</td><td className="num">{yen(rv - pv)}</td>
+                  <td className="num">{yen(ex)}</td><td className="num">{yen(pe)}</td><td className="num">{yen(ex - pe)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
 
       <h3>確認が必要な仕訳</h3>
       <p className="sub">証憑から自動で確定した仕訳のうち、Claudeの確信度が低いものです。内容を確認して「確認済み」にしてください。</p>

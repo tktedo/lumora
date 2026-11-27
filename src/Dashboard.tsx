@@ -37,7 +37,7 @@ export default function Dashboard({ clients, refreshKey, onOpen, onClientsChange
 
   return (
     <div>
-      {status && !status.has_api_key && (
+      {status && status.provider === "claude" && !status.has_api_key && (
         <div className="banner warn">
           APIキーが未設定のため、証憑の自動仕訳は停止しています(証憑の検出のみ行います)。
           <button onClick={onOpenSettings}>設定を開く</button>

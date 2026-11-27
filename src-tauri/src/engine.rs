@@ -386,6 +386,30 @@ pub fn parse_response(v: &Value) -> Result<Proposal, AnalyzeError> {
     Ok(p)
 }
 
+/// 1回のAPI呼び出しのトークン使用量(キャッシュの効き具合も見える)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// キャッシュに当たらなかった入力
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    /// キャッシュに書き込んだ入力(通常の1.25倍の料金)
+    pub cache_creation_tokens: i64,
+    /// キャッシュから読んだ入力(通常の0.1倍の料金)
+    pub cache_read_tokens: i64,
+}
+
+pub fn parse_usage(v: &Value) -> Option<Usage> {
+    let u = v.get("usage").filter(|u| u.is_object())?;
+    let n = |k: &str| u[k].as_i64().unwrap_or(0);
+    Some(Usage {
+        input_tokens: n("input_tokens"),
+        output_tokens: n("output_tokens"),
+        cache_creation_tokens: n("cache_creation_input_tokens"),
+        cache_read_tokens: n("cache_read_input_tokens"),
+    })
+}
+
+/// 結果と使用量を別々に返す(出力が途中で切れて仕訳にできなくても、費用はかかっているので記録できるように)
 pub async fn analyze(
     api_key: &str,
     model: &str,
@@ -394,32 +418,41 @@ pub async fn analyze(
     ext: &str,
     name: &str,
     bytes: &[u8],
-) -> Result<Proposal, AnalyzeError> {
+) -> (Result<Proposal, AnalyzeError>, Option<Usage>) {
     let body = build_request(model, client_name, ctx, ext, name, bytes);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| AnalyzeError::Transient(e.to_string()))?;
-    let res = client
+    let client = match reqwest::Client::builder().timeout(Duration::from_secs(300)).build() {
+        Ok(c) => c,
+        Err(e) => return (Err(AnalyzeError::Transient(e.to_string())), None),
+    };
+    let res = match client
         .post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", api_key)
         .header("anthropic-version", "2023-06-01")
         .json(&body)
         .send()
         .await
-        .map_err(|e| AnalyzeError::Transient(format!("通信エラー: {e}")))?;
+    {
+        Ok(r) => r,
+        Err(e) => return (Err(AnalyzeError::Transient(format!("通信エラー: {e}"))), None),
+    };
     let status = res.status();
-    let v: Value = res.json().await.map_err(|e| AnalyzeError::Transient(format!("応答を読み取れません: {e}")))?;
+    let v: Value = match res.json().await {
+        Ok(v) => v,
+        Err(e) => return (Err(AnalyzeError::Transient(format!("応答を読み取れません: {e}"))), None),
+    };
     if !status.is_success() {
         let msg = v["error"]["message"].as_str().unwrap_or("不明なエラー").to_string();
         let text = format!("APIエラー({}): {}", status.as_u16(), msg);
-        return Err(match status.as_u16() {
-            401 | 403 => AnalyzeError::Auth(text),
-            429 | 500 | 502 | 503 | 529 => AnalyzeError::Transient(text),
-            _ => AnalyzeError::Fatal(text),
-        });
+        return (
+            Err(match status.as_u16() {
+                401 | 403 => AnalyzeError::Auth(text),
+                429 | 500 | 502 | 503 | 529 => AnalyzeError::Transient(text),
+                _ => AnalyzeError::Fatal(text),
+            }),
+            None,
+        );
     }
-    parse_response(&v)
+    (parse_response(&v), parse_usage(&v))
 }
 
 // ---------- 検証して、確認待ちの仕訳として登録する ----------
@@ -625,6 +658,8 @@ mod tests {
             kind: "法人".into(),
             fiscal_end_month: 12,
             evidence_dir: String::new(),
+            client_code: String::new(),
+            software: String::new(),
             period_from: String::new(),
             period_to: String::new(),
         }
@@ -657,6 +692,24 @@ mod tests {
                 reason: "理由".into(),
             }],
         }
+    }
+
+    #[test]
+    fn reads_and_records_token_usage_including_cache() {
+        let v = json!({ "usage": {
+            "input_tokens": 120, "output_tokens": 340,
+            "cache_creation_input_tokens": 5_000, "cache_read_input_tokens": 0 } });
+        let u = parse_usage(&v).unwrap();
+        assert_eq!((u.input_tokens, u.output_tokens, u.cache_creation_tokens, u.cache_read_tokens), (120, 340, 5_000, 0));
+        assert!(parse_usage(&json!({})).is_none(), "usageがなければ記録しない");
+
+        let db = temp_db("usage");
+        db.record_usage(1, "model-a", &u).unwrap();
+        db.record_usage(2, "model-a", &Usage { input_tokens: 100, output_tokens: 300, cache_creation_tokens: 0, cache_read_tokens: 5_000 }).unwrap();
+        let t = db.usage_totals().unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].1, 2);
+        assert_eq!((t[0].2.input_tokens, t[0].2.cache_read_tokens, t[0].2.cache_creation_tokens), (220, 5_000, 5_000));
     }
 
     #[test]

@@ -14,6 +14,8 @@ fn test_client() -> Client {
         kind: "法人".into(),
         fiscal_end_month: 2,
         evidence_dir: String::new(),
+            client_code: String::new(),
+            software: String::new(),
         period_from: String::new(),
         period_to: String::new(),
     }
@@ -543,7 +545,7 @@ fn save_opening_replaces_and_requires_balance() {
     // 貸借が一致しなければ保存しない
     let err = save(&db, &client, &[line(acc("現金"), "debit", 100), line(acc("資本金"), "credit", 90)]).unwrap_err();
     assert!(err.contains("一致"), "{err}");
-    assert!(!db.has_opening().unwrap());
+    assert!(!db.has_opening("2026-05-31").unwrap());
 
     // 金額0の行は無視される
     let r = save(&db, &client, &[line(acc("現金"), "debit", 100), line(acc("資本金"), "credit", 100), line(acc("売掛金"), "debit", 0)]).unwrap();
@@ -564,4 +566,73 @@ fn save_opening_replaces_and_requires_balance() {
     // 失敗した保存では、元の開始残高が残る
     assert!(save(&db, &client, &[line(acc("現金"), "debit", 1)]).is_err());
     assert_eq!(opening(&db)[0].amount, 500);
+}
+
+#[test]
+fn prior_year_import_summarizes_pl_by_month() {
+    // 前期の仕訳をICSの形式で作り、前期比較用に取り込む(仕訳には入らない)
+    let src = temp_db("prior_src");
+    src.save_ics_meta("1", "x").unwrap();
+    src.import_ics_accounts(&[(101, "現金".into()), (411, "売上高".into()), (722, "備品・消耗品費".into())]).unwrap();
+    let a = |n: &str| src.account_by_name(n).unwrap().unwrap().id;
+    for (date, d, c, amt) in [
+        ("2025-03-05", "現金", "売上高", 1_000),
+        ("2025-03-20", "売上高", "現金", 100), // 取消
+        ("2025-04-02", "備品・消耗品費", "現金", 300),
+    ] {
+        let e = NewEntry::simple(date, "x", (a(d), None), (a(c), None), amt, "out_of_scope", 0, None, None);
+        let id = src.add_entry(&e, "manual", None, false, None, None).unwrap();
+        src.confirm_entries(&[id]).unwrap();
+    }
+    let (bytes, _) = build_export(&src, &test_client(), "2025-01-01", "2025-12-31").unwrap();
+    let (text, _, _) = encoding_rs::SHIFT_JIS.decode(&bytes);
+
+    let db = temp_db("prior_dst");
+    db.import_ics_accounts(&[(101, "現金".into()), (411, "売上高".into()), (722, "備品・消耗品費".into())]).unwrap();
+    let r = journal::import_prior(&db, &text).unwrap();
+    assert!(r.errors.is_empty() && r.unmapped.is_empty(), "{:?} {:?}", r.errors, r.unmapped);
+    assert_eq!(db.entries().unwrap().len(), 0, "仕訳には入らない");
+
+    let st = db.prior_status().unwrap();
+    assert_eq!((st.month_from.as_str(), st.month_to.as_str()), ("2025-03", "2025-04"));
+    // 今期(2026年3月〜4月)に対応する前期
+    let tb = db.prior_trial_balance("2026-03-01", "2026-04-30").unwrap();
+    let get = |n: &str| tb.rows.iter().find(|r| r.name == n).map(|r| (r.dr, r.cr)).unwrap();
+    assert_eq!(get("売上高"), (0, 900));
+    assert_eq!(get("備品・消耗品費"), (300, 0));
+    let m = db.prior_monthly("2026-03-01", "2026-04-30").unwrap();
+    assert_eq!((m[0].month.as_str(), m[0].revenue, m[0].expense), ("2026-03", 900, 0));
+    assert_eq!((m[1].month.as_str(), m[1].revenue, m[1].expense), ("2026-04", 0, 300));
+    // 再取込は置き換え
+    journal::import_prior(&db, &text).unwrap();
+    assert_eq!(db.prior_status().unwrap().rows, 2); // 月×科目
+}
+
+#[test]
+fn opening_balance_is_per_period_and_not_a_movement_of_its_own_period() {
+    let db = temp_db("opening_per_period");
+    let acc = |n: &str| db.account_by_name(n).unwrap().unwrap().id;
+    let line = |id: i64, side: &str, amount: i64| crate::ics::opening::OpeningInput { account_id: id, sub_id: None, side: side.into(), amount };
+    let mut client = test_client();
+    // 2026年の開始残高(2025-12-31付け)
+    client.period_from = "2026-01-01".into();
+    client.period_to = "2026-12-31".into();
+    crate::ics::opening::save(&db, &client, &[line(acc("現金"), "debit", 100), line(acc("元入金"), "credit", 100)]).unwrap();
+    // 2025年の開始残高(2024-12-31付け)を入れても、2026年の分は消えない
+    client.period_from = "2025-01-01".into();
+    client.period_to = "2025-12-31".into();
+    crate::ics::opening::save(&db, &client, &[line(acc("現金"), "debit", 50), line(acc("元入金"), "credit", 50)]).unwrap();
+    assert_eq!(db.entries().unwrap().iter().filter(|e| e.source == "ics_opening").count(), 2);
+    // 同じ期をもう一度入れると、その期だけ置き換わる
+    crate::ics::opening::save(&db, &client, &[line(acc("現金"), "debit", 60), line(acc("元入金"), "credit", 60)]).unwrap();
+    assert_eq!(db.entries().unwrap().iter().filter(|e| e.source == "ics_opening").count(), 2);
+
+    // 2025年の試算表: 2026年の開始残高(2025-12-31付け)は、2025年の借方・貸方の動きに入らない
+    let tb = db.trial_balance("2025-01-01", "2025-01-01", "2025-12-31", 12, crate::db::TaxView::Settings).unwrap();
+    let cash = tb.rows.iter().find(|r| r.name == "現金").unwrap();
+    assert_eq!((cash.pre_dr, cash.dr, cash.cr), (60, 0, 0), "前期残高=2025年の開始残高、動きなし");
+    // 2026年の試算表: 前期残高は、直前の開始残高(2025-12-31付けの100)だけ。2024-12-31付けの60は足さない
+    let tb26 = db.trial_balance("2026-01-01", "2026-01-01", "2026-12-31", 12, crate::db::TaxView::Settings).unwrap();
+    let cash26 = tb26.rows.iter().find(|r| r.name == "現金").unwrap();
+    assert_eq!((cash26.pre_dr, cash26.dr, cash26.cr), (100, 0, 0));
 }

@@ -111,6 +111,7 @@ fn totals(rows: &[Row]) -> (i64, i64) {
 
 pub fn preview(db: &Db, client: &Client, text: &str) -> Result<Preview, String> {
     let date = opening_date(client)?;
+    let existing = db.has_opening(&date).map_err(|e| e.to_string())?;
     let rows = parse(text)?;
     let accounts = db.accounts().map_err(|e| e.to_string())?;
     let subs = db.sub_accounts().map_err(|e| e.to_string())?;
@@ -142,7 +143,7 @@ pub fn preview(db: &Db, client: &Client, text: &str) -> Result<Preview, String> 
         credit_total,
         new_accounts,
         new_subs,
-        existing: db.has_opening().map_err(|e| e.to_string())?,
+        existing,
     })
 }
 
@@ -241,6 +242,8 @@ mod tests {
             kind: "法人".into(),
             fiscal_end_month: 5,
             evidence_dir: String::new(),
+            client_code: String::new(),
+            software: String::new(),
             period_from: "2026-06-01".into(),
             period_to: "2027-05-31".into(),
         }
@@ -323,7 +326,7 @@ mod tests {
         let unbalanced = format!("{HEADER}\"借方\",\"現金及び預金\",\"現金及び預金\",\"現金\",\"補助科目なし\",\"100\"\n");
         let err = import(&db, &client(), &unbalanced).unwrap_err();
         assert!(err.contains("一致"), "{err}");
-        assert!(!db.has_opening().unwrap());
+        assert!(!db.has_opening("2026-05-31").unwrap());
         assert!(import(&db, &client(), "a,b,c\n1,2,3\n").is_err());
         // 会計期間が未設定なら取り込めない
         let mut c = client();

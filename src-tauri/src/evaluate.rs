@@ -414,6 +414,8 @@ mod tests {
             kind: "法人".into(),
             fiscal_end_month: 3,
             evidence_dir: String::new(),
+            client_code: String::new(),
+            software: String::new(),
             period_from: String::new(),
             period_to: String::new(),
         };

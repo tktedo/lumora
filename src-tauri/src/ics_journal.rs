@@ -470,6 +470,9 @@ fn group_rows(rows: &[JRow]) -> Vec<Vec<usize>> {
 pub fn import_journal(db: &Db, client: &Client, text: &str, replace: bool, until: Option<&str>) -> Result<JournalImportResult, String> {
     let parsed = limit_until(parse_journal(text)?, until)?;
     let accounts = db.accounts().map_err(|e| e.to_string())?;
+    if replace {
+        db.check_source_unlocked("ics")?;
+    }
     let existing = db.count_ics_entries().map_err(|e| e.to_string())?;
     if existing > 0 && !replace {
         return Err(format!("すでにICSから取り込んだ仕訳が{existing}件あります。「置き換える」を選んでください"));
@@ -576,4 +579,157 @@ fn import_groups(
         }
     }
     Ok(res)
+}
+
+// ---------- 前期の仕訳(前期比較用) ----------
+// 仕訳としては取り込まず、損益科目の金額を月ごとに集計して別の表(prior_pl)に保存する。
+// 仕訳・開始残高・出力には影響しない。金額は、ICSのCSVの金額(税込)のまま。
+
+#[derive(Serialize, Default)]
+pub struct PriorImportResult {
+    pub rows: usize,
+    pub date_from: String,
+    pub date_to: String,
+    /// 集計した損益科目の数
+    pub accounts: usize,
+    /// Lumoraの科目に対応づけできなかったICSの科目(これらは集計に含まれない)
+    pub unmapped: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Serialize, Default)]
+pub struct PriorStatus {
+    pub rows: i64,
+    pub month_from: String,
+    pub month_to: String,
+}
+
+/// "2026-03" の年を years だけずらす
+pub fn shift_month(m: &str, years: i32) -> String {
+    match (m.get(0..4).and_then(|y| y.parse::<i32>().ok()), m.get(4..)) {
+        (Some(y), Some(rest)) => format!("{:04}{}", y + years, rest),
+        _ => m.to_string(),
+    }
+}
+
+pub fn import_prior(db: &Db, text: &str) -> Result<PriorImportResult, String> {
+    let parsed = parse_journal(text)?;
+    let accounts = db.accounts().map_err(|e| e.to_string())?;
+    let mut by_code: HashMap<i64, Option<Account>> = HashMap::new();
+    let mut unmapped: BTreeSet<String> = BTreeSet::new();
+    let mut sums: HashMap<(String, i64), i64> = HashMap::new();
+    for r in &parsed.rows {
+        let month = r.date.get(0..7).unwrap_or_default().to_string();
+        for (s, sign) in [(&r.dr, 1i64), (&r.cr, -1i64)] {
+            if s.code == SHOKUCHI {
+                continue;
+            }
+            if !by_code.contains_key(&s.code) {
+                let acc = resolve_code(db, &accounts, s.code, &s.name)?
+                    .and_then(|id| accounts.iter().find(|a| a.id == id).cloned());
+                if acc.is_none() {
+                    unmapped.insert(format!("{} {}", s.code, normalize(&s.name)));
+                }
+                by_code.insert(s.code, acc);
+            }
+            if let Some(Some(a)) = by_code.get(&s.code) {
+                if a.report == "損益計算書" {
+                    *sums.entry((month.clone(), a.id)).or_insert(0) += sign * r.amount;
+                }
+            }
+        }
+    }
+    let mut res = PriorImportResult {
+        rows: parsed.rows.len(),
+        date_from: parsed.rows.iter().map(|r| r.date.clone()).min().unwrap_or_default(),
+        date_to: parsed.rows.iter().map(|r| r.date.clone()).max().unwrap_or_default(),
+        accounts: sums.keys().map(|k| k.1).collect::<BTreeSet<_>>().len(),
+        unmapped: unmapped.into_iter().collect(),
+        errors: parsed.errors.clone(),
+    };
+    if sums.is_empty() {
+        res.errors.push("損益科目の仕訳がありませんでした(取り込んでいません)".into());
+        return Ok(res);
+    }
+    db.conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+    let r = (|| -> rusqlite::Result<()> {
+        db.conn.execute("DELETE FROM prior_pl", [])?;
+        for ((month, id), net) in &sums {
+            db.conn.execute("INSERT INTO prior_pl (month, account_id, net) VALUES (?1, ?2, ?3)", params![month, id, net])?;
+        }
+        Ok(())
+    })();
+    db.conn.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" }).map_err(|e| e.to_string())?;
+    r.map_err(|e| e.to_string())?;
+    Ok(res)
+}
+
+impl Db {
+    pub fn prior_status(&self) -> rusqlite::Result<PriorStatus> {
+        self.conn.query_row("SELECT COUNT(*), COALESCE(MIN(month), ''), COALESCE(MAX(month), '') FROM prior_pl", [], |r| {
+            Ok(PriorStatus { rows: r.get(0)?, month_from: r.get(1)?, month_to: r.get(2)? })
+        })
+    }
+
+    pub fn clear_prior(&self) -> rusqlite::Result<usize> {
+        self.conn.execute("DELETE FROM prior_pl", [])
+    }
+
+    /// 今期の期間(from〜to)に対応する前期(1年前の同じ月)の損益を、試算表の形で返す
+    pub fn prior_trial_balance(&self, from: &str, to: &str) -> rusqlite::Result<crate::db::TrialBalance> {
+        let (pf, pt) = (shift_month(from.get(0..7).unwrap_or(from), -1), shift_month(to.get(0..7).unwrap_or(to), -1));
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.name, a.report, a.category, a.sort_order, SUM(p.net)
+             FROM prior_pl p JOIN accounts a ON a.id = p.account_id
+             WHERE p.month >= ?1 AND p.month <= ?2 GROUP BY a.id",
+        )?;
+        let rows = stmt
+            .query_map(params![pf, pt], |r| {
+                let net: i64 = r.get(5)?;
+                Ok(crate::db::TbRow {
+                    account_id: r.get(0)?,
+                    name: r.get(1)?,
+                    report: r.get(2)?,
+                    category: r.get(3)?,
+                    sort_order: r.get(4)?,
+                    sub_id: None,
+                    sub_name: None,
+                    pre_dr: 0,
+                    pre_cr: 0,
+                    dr: net.max(0),
+                    cr: (-net).max(0),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(crate::db::TrialBalance { rows, prior_profit: 0, ytd_pre_profit: 0, period_profit: 0, basis: "inclusive".into() })
+    }
+
+    /// 前期の月別の収益・費用。月は今期の年に直して返す(同じ月どうしを並べやすくする)
+    pub fn prior_monthly(&self, from: &str, to: &str) -> rusqlite::Result<Vec<crate::db::MonthRow>> {
+        let (pf, pt) = (shift_month(from.get(0..7).unwrap_or(from), -1), shift_month(to.get(0..7).unwrap_or(to), -1));
+        let rev = REVENUE_CATEGORIES.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(",");
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT p.month,
+                    COALESCE(SUM(CASE WHEN a.category IN ({rev}) THEN -p.net END), 0),
+                    COALESCE(SUM(CASE WHEN a.category NOT IN ({rev}) THEN p.net END), 0)
+             FROM prior_pl p JOIN accounts a ON a.id = p.account_id
+             WHERE p.month >= ?1 AND p.month <= ?2 GROUP BY p.month ORDER BY p.month"
+        ))?;
+        let rows = stmt.query_map(params![pf, pt], |r| {
+            let m: String = r.get(0)?;
+            Ok(crate::db::MonthRow { month: shift_month(&m, 1), revenue: r.get(1)?, expense: r.get(2)? })
+        })?;
+        rows.collect()
+    }
+}
+
+#[cfg(test)]
+mod prior_tests {
+    use super::*;
+
+    #[test]
+    fn shift_month_moves_year() {
+        assert_eq!(shift_month("2026-03", -1), "2025-03");
+        assert_eq!(shift_month("2025-12", 1), "2026-12");
+    }
 }

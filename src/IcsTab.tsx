@@ -10,6 +10,8 @@ import {
   type JournalPreview,
   type MissingAccount,
   type OpeningPreview,
+  type PriorImportResult,
+  type PriorStatus,
   type SubAccount,
 } from "./api";
 import { fiscalRange } from "./util";
@@ -112,6 +114,8 @@ export default function IcsTab({ client, accounts, subs, entries, onChanged }: P
   const [jUntil, setJUntil] = useState("");
   const [jPreview, setJPreview] = useState<JournalPreview | null>(null);
   // 開始残高の取込
+  const [prior, setPrior] = useState<PriorStatus | null>(null);
+  const [priorRes, setPriorRes] = useState<PriorImportResult | null>(null);
   const [oPath, setOPath] = useState("");
   const [oUsePrev, setOUsePrev] = useState(false);
   const [oPreview, setOPreview] = useState<OpeningPreview | null>(null);
@@ -122,6 +126,7 @@ export default function IcsTab({ client, accounts, subs, entries, onChanged }: P
       setInfo(i);
       setCode(i.company_code);
       setName(i.company_name);
+      setPrior(await api.priorYearStatus(client.id));
     } catch (e) {
       setMsg({ ok: false, text: String(e) });
     }
@@ -488,6 +493,52 @@ export default function IcsTab({ client, accounts, subs, entries, onChanged }: P
               </button>
             </>
           )}
+        </div>
+      )}
+
+      <h3>6-2. 前期の仕訳を取り込む(前期比較用)</h3>
+      <p className="sub">
+        前期のICSの仕訳CSVから、損益科目の金額を月ごとに集計して保存します。仕訳・開始残高・ICSへの出力には影響しません。
+        試算表(損益計算書)と概要の月次推移で、前年同月と比べられます。金額はCSVのまま(税込)です。
+        貸借対照表の前期の数字は、開始残高の「前期残高」を使います。科目が対応づけされていないと、その科目は集計されません(上の6で先に対応づけしてください)。
+      </p>
+      <div className="row" style={{ alignItems: "center", marginBottom: 6 }}>
+        <button
+          style={{ marginLeft: 0 }}
+          onClick={() =>
+            run("前期の取込", async () => {
+              const path = await pickFile("ICSの仕訳CSV(前期)", ["csv", "CSV"]);
+              if (!path) return;
+              const r = await api.importIcsPrior(client.id, path);
+              setPriorRes(r);
+              setImportDetail(r.errors);
+              if (r.errors.length > 0 && r.accounts === 0) return;
+              return `前期の ${r.rows} 行(${r.date_from} 〜 ${r.date_to})を集計しました(損益科目 ${r.accounts} 件)`;
+            })
+          }
+        >
+          前期のICSの仕訳CSVを選ぶ…
+        </button>
+        {prior && prior.rows > 0 && (
+          <>
+            <span>取込済み: {prior.month_from} 〜 {prior.month_to}</span>
+            <button
+              onClick={() =>
+                run("前期の削除", async () => {
+                  await api.clearPriorYear(client.id);
+                  setPriorRes(null);
+                  return "前期の比較用データを削除しました";
+                })
+              }
+            >
+              削除
+            </button>
+          </>
+        )}
+      </div>
+      {priorRes && priorRes.unmapped.length > 0 && (
+        <div className="banner warn">
+          対応づけできなかった科目があり、集計に含まれていません: {priorRes.unmapped.join("、")}
         </div>
       )}
 

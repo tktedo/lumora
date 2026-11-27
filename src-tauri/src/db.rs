@@ -403,7 +403,7 @@ pub struct Db {
 }
 
 /// 集計用の仕訳明細。build_lines() が作る一時テーブルを参照する
-const LINES_CTE: &str = "WITH lines AS (SELECT aid, sid, date, dr, cr FROM temp.lines)";
+const LINES_CTE: &str = "WITH lines AS (SELECT aid, sid, date, dr, cr, op FROM temp.lines)";
 
 fn revenue_list() -> String {
     REVENUE_CATEGORIES
@@ -561,9 +561,29 @@ impl Db {
                 account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
                 ics_code INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS prior_pl (
+                month TEXT NOT NULL,
+                account_id INTEGER NOT NULL REFERENCES accounts(id),
+                net INTEGER NOT NULL,
+                PRIMARY KEY (month, account_id)
+            );
+            CREATE TABLE IF NOT EXISTS period_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS ics_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS api_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                evidence_id INTEGER,
+                model TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
             );
             CREATE TABLE IF NOT EXISTS tax_settings (
                 fiscal_year INTEGER PRIMARY KEY,
@@ -979,6 +999,81 @@ impl Db {
         (d.account_id, d.sub_id, c.account_id, c.sub_id, total)
     }
 
+    // ---------- 期の締め(ロック) ----------
+
+    /// この日付までの仕訳は、追加・修正・削除・確定解除できない(年度繰越で設定)。なければ None
+    pub fn locked_through(&self) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM period_meta WHERE key = 'locked_through'", [], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn set_locked_through(&self, date: Option<&str>) -> rusqlite::Result<()> {
+        match date {
+            Some(d) => self.conn.execute(
+                "INSERT INTO period_meta (key, value) VALUES ('locked_through', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![d],
+            )?,
+            None => self.conn.execute("DELETE FROM period_meta WHERE key = 'locked_through'", [])?,
+        };
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> rusqlite::Result<Option<String>> {
+        self.conn.query_row("SELECT value FROM period_meta WHERE key = ?1", params![key], |r| r.get(0)).optional()
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO period_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// 締めた期の日付なら、エラーにする。次の期の開始残高(締めた日付ちょうど付けのもの)は、締めた後も入れられる
+    pub fn check_unlocked(&self, date: &str, source: &str) -> Result<(), String> {
+        let Some(lock) = self.locked_through().map_err(|e| e.to_string())? else { return Ok(()) };
+        let date = date.trim();
+        if date <= lock.as_str() && !(source == "ics_opening" && date >= lock.as_str()) {
+            return Err(format!(
+                "{date} は、{lock}まで締めた期の日付のため、仕訳を変更できません。変更するときは、「事業所設定」で締めを解除してください"
+            ));
+        }
+        Ok(())
+    }
+
+    /// 既存の仕訳が、締めた期のものでないか確認する(修正・削除・確定解除の前に呼ぶ)
+    pub fn check_entry_unlocked(&self, id: i64) -> Result<(), String> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row("SELECT date, source FROM entries WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match row {
+            Some((date, source)) => self.check_unlocked(&date, &source),
+            None => Ok(()),
+        }
+    }
+
+    /// 取込元(ics / mf)の仕訳を丸ごと置き換える前に、締めた期の仕訳が含まれないか確認する
+    pub fn check_source_unlocked(&self, source: &str) -> Result<(), String> {
+        let Some(lock) = self.locked_through().map_err(|e| e.to_string())? else { return Ok(()) };
+        let n: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE source = ?1 AND date <= ?2",
+                params![source, lock],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if n > 0 {
+            return Err(format!("{lock}まで締めた期の仕訳({n}件)が含まれるため、置き換えられません。先に「事業所設定」で締めを解除してください"));
+        }
+        Ok(())
+    }
+
     pub fn add_entry(
         &self,
         e: &NewEntry,
@@ -989,6 +1084,7 @@ impl Db {
         note: Option<&str>,
     ) -> Result<i64, String> {
         let s = |e: rusqlite::Error| e.to_string();
+        self.check_unlocked(&e.date, source)?;
         let lines = self.validate_entry(e)?;
         let (da, ds, ca, cs, total) = Self::summary_params(&lines);
         self.conn.execute_batch("BEGIN").map_err(s)?;
@@ -1030,6 +1126,8 @@ impl Db {
         if exists == 0 {
             return Err("修正する仕訳が見つかりません".into());
         }
+        self.check_entry_unlocked(id)?;
+        self.check_unlocked(&e.date, "manual")?;
         if self.is_confirmed(id).map_err(s)? {
             return Err("確定済みの仕訳は修正できません。先に「確定解除」してください".into());
         }
@@ -1194,7 +1292,7 @@ impl Db {
         self.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS lines (
                 aid INTEGER NOT NULL, sid INTEGER, date TEXT NOT NULL,
-                dr INTEGER NOT NULL, cr INTEGER NOT NULL);
+                dr INTEGER NOT NULL, cr INTEGER NOT NULL, op INTEGER NOT NULL DEFAULT 0);
              DELETE FROM temp.lines;",
         )?;
 
@@ -1206,36 +1304,38 @@ impl Db {
         if !any_split {
             // 税抜に分ける必要がなければ、SQLだけで明細行をそのまま写す(件数が多くても速い)
             self.conn.execute_batch(
-                "INSERT INTO temp.lines (aid, sid, date, dr, cr)
+                "INSERT INTO temp.lines (aid, sid, date, dr, cr, op)
                    SELECT l.account_id, l.sub_id, e.date,
                           CASE WHEN l.side = 'debit' THEN l.amount ELSE 0 END,
-                          CASE WHEN l.side = 'credit' THEN l.amount ELSE 0 END
+                          CASE WHEN l.side = 'credit' THEN l.amount ELSE 0 END,
+                          CASE WHEN e.source = 'ics_opening' THEN 1 ELSE 0 END
                    FROM entry_lines l JOIN entries e ON e.id = l.entry_id;",
             )?;
             return Ok(());
         }
-        type Row = (String, String, i64, Option<i64>, i64, String, i64, i64, Option<String>);
+        type Row = (String, String, i64, Option<i64>, i64, String, i64, i64, Option<String>, i64);
         let rows: Vec<Row> = {
             let mut stmt = self.conn.prepare(
-                "SELECT e.date, l.side, l.account_id, l.sub_id, l.amount, l.tax_code, l.tax_amount, l.tax_rate, l.invoice_status
+                "SELECT e.date, l.side, l.account_id, l.sub_id, l.amount, l.tax_code, l.tax_amount, l.tax_rate, l.invoice_status,
+                        CASE WHEN e.source = 'ics_opening' THEN 1 ELSE 0 END
                  FROM entry_lines l JOIN entries e ON e.id = l.entry_id",
             )?;
             let it = stmt.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
             })?;
             it.collect::<rusqlite::Result<_>>()?
         };
 
         let tx = self.conn.unchecked_transaction()?;
         {
-            let mut ins = tx.prepare("INSERT INTO temp.lines (aid, sid, date, dr, cr) VALUES (?1, ?2, ?3, ?4, ?5)")?;
-            for (date, side, aid, sid, amount, code, tax, rate, invoice) in rows {
+            let mut ins = tx.prepare("INSERT INTO temp.lines (aid, sid, date, dr, cr, op) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+            for (date, side, aid, sid, amount, code, tax, rate, invoice, op) in rows {
                 let debit = side == "debit";
                 let put = |ins: &mut rusqlite::Statement, a: i64, sub: Option<i64>, v: i64| {
                     if debit {
-                        ins.execute(params![a, sub, date, v, 0])
+                        ins.execute(params![a, sub, date, v, 0, op])
                     } else {
-                        ins.execute(params![a, sub, date, 0, v])
+                        ins.execute(params![a, sub, date, 0, v, op])
                     }
                 };
                 let setting = effective_setting(&settings, fiscal_year_of(&date, fiscal_end_month));
@@ -1279,9 +1379,20 @@ impl Db {
         view: TaxView,
     ) -> rusqlite::Result<TrialBalance> {
         self.build_lines(fiscal_end_month, view)?;
-        let pre = "((a.report = '貸借対照表' AND l.date < ?2) OR
-                    (a.report = '損益計算書' AND l.date >= ?1 AND l.date < ?2))";
-        let per = "(l.date >= ?2 AND l.date <= ?3)";
+        // 開始残高(期首日の前日付け)が集計開始日より前にあるときは、その残高が期首の確定値になる。
+        // それ以前の日付の仕訳(前の期の開始残高や、取り込んだ前期の仕訳)は、貸借対照表の前期残高に足さない(二重になるため)
+        let open_date: String = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(date), '') FROM entries WHERE source = 'ics_opening' AND date < ?1",
+                params![from],
+                |r| r.get(0),
+            )?;
+        let pre = "((a.report = '貸借対照表' AND l.date < ?2
+                      AND (?4 = '' OR (l.op = 1 AND l.date = ?4) OR (l.op = 0 AND l.date > ?4)))
+                    OR (a.report = '損益計算書' AND l.date >= ?1 AND l.date < ?2))";
+        // 開始残高の仕訳は「期首日の前日」付けだが、その日の動きではない(次の期の期首残高)ので、期間の借方・貸方には入れない
+        let per = "(l.date >= ?2 AND l.date <= ?3 AND l.op = 0)";
         let sql = format!(
             "{LINES_CTE}
              SELECT a.id, a.name, a.report, a.category, a.sort_order, l.sid, s.name,
@@ -1296,7 +1407,7 @@ impl Db {
              ORDER BY a.sort_order, a.id, l.sid"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![fy_start, from, to], |r| {
+        let rows = stmt.query_map(params![fy_start, from, to, open_date], |r| {
             Ok(TbRow {
                 account_id: r.get(0)?,
                 name: r.get(1)?,
@@ -1320,13 +1431,13 @@ impl Db {
         let (prior_profit, ytd_pre_profit, period_profit) = self.conn.query_row(
             &format!(
                 "{LINES_CTE}
-                 SELECT COALESCE(SUM(CASE WHEN l.date < ?1 THEN l.cr - l.dr END), 0),
+                 SELECT COALESCE(SUM(CASE WHEN l.date < ?1 AND (?4 = '' OR l.date > ?4) THEN l.cr - l.dr END), 0),
                         COALESCE(SUM(CASE WHEN l.date >= ?1 AND l.date < ?2 THEN l.cr - l.dr END), 0),
                         COALESCE(SUM(CASE WHEN l.date >= ?2 AND l.date <= ?3 THEN l.cr - l.dr END), 0)
                  FROM lines l JOIN accounts a ON a.id = l.aid
                  WHERE a.report = '損益計算書'"
             ),
-            params![fy_start, from, to],
+            params![fy_start, from, to, open_date],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
         )?;
         let basis = match view {
@@ -1476,6 +1587,37 @@ impl Db {
             params![body],
         )?;
         Ok(())
+    }
+
+    /// Claude APIの1回の呼び出しのトークン使用量を記録する
+    pub fn record_usage(&self, evidence_id: i64, model: &str, u: &crate::engine::Usage) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO api_usage (evidence_id, model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![evidence_id, model, u.input_tokens, u.output_tokens, u.cache_creation_tokens, u.cache_read_tokens],
+        )?;
+        Ok(())
+    }
+
+    /// モデルごとの使用量の合計(呼び出し回数, 入力, 出力, キャッシュ書込, キャッシュ読取)
+    pub fn usage_totals(&self) -> rusqlite::Result<Vec<(String, i64, crate::engine::Usage)>> {
+        let mut st = self.conn.prepare(
+            "SELECT model, COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(cache_creation_tokens), SUM(cache_read_tokens)
+             FROM api_usage GROUP BY model ORDER BY model",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                crate::engine::Usage {
+                    input_tokens: r.get(2)?,
+                    output_tokens: r.get(3)?,
+                    cache_creation_tokens: r.get(4)?,
+                    cache_read_tokens: r.get(5)?,
+                },
+            ))
+        })?;
+        rows.collect()
     }
 
     pub fn set_evidence_status(

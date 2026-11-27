@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, type Client, type TaxSetting } from "./api";
-import { SIMPLIFIED_CATEGORIES, effectiveTaxSetting, fiscalYearOf, fyLabel, taxWarnings, ymd } from "./util";
+import { SIMPLIFIED_CATEGORIES, clientFiscalYear, effectiveTaxSetting, fyLabel, taxWarnings } from "./util";
 
 type Props = {
   client: Client;
@@ -24,7 +24,7 @@ export function summarize(t: TaxSetting): string {
 }
 
 export default function TaxSettings({ client, settings, onChanged }: Props) {
-  const currentFy = fiscalYearOf(ymd(new Date()), client.fiscal_end_month);
+  const currentFy = clientFiscalYear(client);
   const [fy, setFy] = useState(currentFy);
   const eff = useMemo(() => effectiveTaxSetting(settings, fy), [settings, fy]);
   const [draft, setDraft] = useState<TaxSetting>(eff.setting);

@@ -65,6 +65,7 @@ export default function App() {
             client={current}
             refreshKey={refreshKey}
             onClientUpdated={loadClients}
+            onDeleted={async () => { await loadClients(); setView({ kind: "home" }); }}
             onOpenSettings={() => setView({ kind: "settings" })}
           />
         )}

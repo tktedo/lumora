@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type Account, type Client, type Entry, type TaxSetting } from "./api";
 import type { Preset } from "./EntryForm";
-import { effectiveTaxSetting, fiscalRange, fiscalYearOf, sideText, yen } from "./util";
+import { clientPeriod, effectiveTaxSetting, fiscalYearOf, sideText, yen } from "./util";
 
 type Props = {
   client: Client;
@@ -17,9 +17,7 @@ type Balances = { kariBarai: number; kariUke: number; stockOpening: number };
 
 /** 決算整理仕訳の入力(ひな形から始める)と、入力済みの決算整理仕訳の一覧 */
 export default function ClosingTab({ client, accounts, entries, taxSettings, onStart, onEdit, onChanged }: Props) {
-  const fy = fiscalRange(client.fiscal_end_month);
-  const from = client.period_from || fy.from;
-  const to = client.period_to || fy.to;
+  const { from, to } = clientPeriod(client);
   const setting = effectiveTaxSetting(taxSettings, fiscalYearOf(to, client.fiscal_end_month)).setting;
   const exclusive = setting.status === "taxable" && setting.method === "exclusive";
   const [bal, setBal] = useState<Balances>({ kariBarai: 0, kariUke: 0, stockOpening: 0 });

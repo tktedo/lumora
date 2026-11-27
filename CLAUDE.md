@@ -18,6 +18,8 @@ ICS または マネーフォワード クラウド会計(MF)へ取り込むCSV�
 | 場所 | 内容 |
 |---|---|
 | `src-tauri/src/engine.rs` | **証憑 → 仕訳**。プロンプト、ツール定義、検証、過去の仕訳の標準(history_digest / counterparty_digest) |
+| `src-tauri/src/local_llm.rs` | **ローカルのAI(Ollama)**。設定で「ローカル」を選ぶと、相談と自動仕訳を Claude の代わりにこれで行う。PDFは読めないので処理待ちのまま残す。出力は Claude の形に直して `parse_response` に渡す |
+| `src-tauri/src/intake.rs` | **LumoraStorage の振り分け**。PDFの先頭の表紙(「QRコード＝顧問先ID(番号)」の文字)で顧問先を判定し、表紙を外して1ページずつ、顧問先の証憑フォルダの `未処理` に置く。元ファイルは `振り分け済み`、判定不能は `振り分け不能` へ。顧問先の「顧問先ID」(`client_code`)と照合 |
 | `src-tauri/src/processor.rs` | フォルダの巡回、証憑の登録、`engine` の呼び出し、APIキー(Windows資格情報) |
 | `src-tauri/src/evaluate.rs` | **正解との照合**(正解はMFまたはICSの仕訳CSV)。範囲を絞った一致率 |
 | `src-tauri/src/mf*.rs` | MF連携。`mf.rs`=出力、`mf_journal.rs`=仕訳の取込、`mf_opening.rs`=開始残高の取込 |

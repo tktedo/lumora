@@ -463,7 +463,8 @@ fn import_inner(db: &Db, text: &str, until: Option<&str>) -> Result<ImportResult
         .map(|x| ((x.account_id, x.name), x.id))
         .collect();
 
-    // 3. 前回のMF取込を消してから、仕訳を入れる
+    // 3. 前回のMF取込を消してから、仕訳を入れる(締めた期の仕訳が含まれるときは置き換えない)
+    db.check_source_unlocked(SOURCE)?;
     result.replaced = existing_count(db)?;
     if result.replaced > 0 {
         db.conn
@@ -703,6 +704,8 @@ mod tests {
             kind: "法人".into(),
             fiscal_end_month: 5,
             evidence_dir: String::new(),
+            client_code: String::new(),
+            software: String::new(),
             period_from: "2026-06-01".into(),
             period_to: "2027-05-31".into(),
         };

@@ -13,6 +13,10 @@ pub struct Client {
     pub fiscal_end_month: i64,
     /// 証憑(領収書・請求書など)の保存先フォルダ
     pub evidence_dir: String,
+    /// 顧問先ID(資料の表紙のQRコードの番号)。空なら振り分けの対象にしない
+    pub client_code: String,
+    /// 使っている会計ソフト: "mf" / "ics" / "none"(Lumoraだけ)。空は未設定
+    pub software: String,
     /// 仕訳を入力できる期間(会計期間)。両方空なら制限なし
     pub period_from: String,
     pub period_to: String,
@@ -40,6 +44,10 @@ pub struct NewClient {
     pub kind: String,
     pub fiscal_end_month: i64,
     pub evidence_dir: String,
+    #[serde(default)]
+    pub client_code: String,
+    #[serde(default)]
+    pub software: String,
     #[serde(default)]
     pub period_from: String,
     #[serde(default)]
@@ -73,6 +81,13 @@ fn validate(c: &NewClient) -> Result<(), String> {
         if pf > pt {
             return Err("会計期間の開始日は終了日より前にしてください".into());
         }
+    }
+    if !["", "mf", "ics", "none"].contains(&c.software.as_str()) {
+        return Err("使用ソフトの指定が不正です".into());
+    }
+    let code = c.client_code.trim();
+    if !code.is_empty() && !code.chars().all(|ch| ch.is_ascii_digit()) {
+        return Err("顧問先IDは数字で入力してください(資料の表紙の番号)".into());
     }
     if name.trim().is_empty() {
         return Err("顧問先名を入力してください".into());
@@ -121,6 +136,23 @@ impl Registry {
                  ALTER TABLE clients ADD COLUMN period_to TEXT NOT NULL DEFAULT '';",
             )?;
         }
+        // 顧問先IDの列がない旧DBに追加
+        let has_code: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('clients') WHERE name = 'client_code'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_code == 0 {
+            conn.execute_batch("ALTER TABLE clients ADD COLUMN client_code TEXT NOT NULL DEFAULT '';")?;
+        }
+        let has_sw: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('clients') WHERE name = 'software'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_sw == 0 {
+            conn.execute_batch("ALTER TABLE clients ADD COLUMN software TEXT NOT NULL DEFAULT '';")?;
+        }
         Ok(Self { conn })
     }
 
@@ -143,7 +175,7 @@ impl Registry {
 
     pub fn list(&self) -> rusqlite::Result<Vec<Client>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, kind, fiscal_end_month, evidence_dir, period_from, period_to FROM clients ORDER BY id",
+            "SELECT id, name, kind, fiscal_end_month, evidence_dir, period_from, period_to, client_code, software FROM clients ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Client {
@@ -154,6 +186,8 @@ impl Registry {
                 evidence_dir: r.get(4)?,
                 period_from: r.get(5)?,
                 period_to: r.get(6)?,
+                client_code: r.get(7)?,
+                software: r.get(8)?,
             })
         })?;
         rows.collect()
@@ -167,12 +201,27 @@ impl Registry {
             .ok_or_else(|| "顧問先が見つかりません".to_string())
     }
 
+    /// 顧問先IDが、ほかの顧問先とかぶっていないか(空は対象外)
+    fn check_code_unique(&self, code: &str, except: Option<i64>) -> Result<(), String> {
+        let code = code.trim().trim_start_matches('0');
+        if code.is_empty() {
+            return Ok(());
+        }
+        for c in self.list().map_err(|e| e.to_string())? {
+            if Some(c.id) != except && c.client_code.trim().trim_start_matches('0') == code {
+                return Err(format!("顧問先ID {code} は「{}」で使われています", c.name));
+            }
+        }
+        Ok(())
+    }
+
     pub fn add(&self, c: &NewClient) -> Result<i64, String> {
         validate(c)?;
+        self.check_code_unique(&c.client_code, None)?;
         self.conn
             .execute(
-                "INSERT INTO clients (name, kind, fiscal_end_month, evidence_dir, period_from, period_to) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![c.name.trim(), c.kind, c.fiscal_end_month, c.evidence_dir.trim(), c.period_from.trim(), c.period_to.trim()],
+                "INSERT INTO clients (name, kind, fiscal_end_month, evidence_dir, period_from, period_to, client_code, software) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![c.name.trim(), c.kind, c.fiscal_end_month, c.evidence_dir.trim(), c.period_from.trim(), c.period_to.trim(), c.client_code.trim(), c.software],
             )
             .map_err(|e| e.to_string())?;
         Ok(self.conn.last_insert_rowid())
@@ -180,12 +229,19 @@ impl Registry {
 
     pub fn update(&self, id: i64, c: &NewClient) -> Result<(), String> {
         validate(c)?;
+        self.check_code_unique(&c.client_code, Some(id))?;
         self.conn
             .execute(
-                "UPDATE clients SET name=?1, kind=?2, fiscal_end_month=?3, evidence_dir=?4, period_from=?5, period_to=?6 WHERE id=?7",
-                params![c.name.trim(), c.kind, c.fiscal_end_month, c.evidence_dir.trim(), c.period_from.trim(), c.period_to.trim(), id],
+                "UPDATE clients SET name=?1, kind=?2, fiscal_end_month=?3, evidence_dir=?4, period_from=?5, period_to=?6, client_code=?7, software=?8 WHERE id=?9",
+                params![c.name.trim(), c.kind, c.fiscal_end_month, c.evidence_dir.trim(), c.period_from.trim(), c.period_to.trim(), c.client_code.trim(), c.software, id],
             )
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 顧問先を一覧から外す(顧問先のデータファイルは消さない)
+    pub fn delete(&self, id: i64) -> Result<(), String> {
+        self.conn.execute("DELETE FROM clients WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
         Ok(())
     }
 }

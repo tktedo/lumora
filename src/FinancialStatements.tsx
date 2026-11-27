@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, type Client, type FsLine, type Statements, type TaxView } from "./api";
-import { fiscalRange } from "./util";
+import { clientPeriod } from "./util";
 
 type Doc = "bs" | "pl" | "sga";
 
 const DOC_LABEL: Record<Doc, string> = { bs: "貸借対照表", pl: "損益計算書", sga: "販売費及び一般管理費の内訳" };
+const SOLE_LABEL: Record<Doc, string> = { bs: "貸借対照表(青色申告決算書)", pl: "損益計算書(青色申告決算書)", sga: "経費の内訳" };
 
 /** マイナスは△で表す */
 const money = (n: number | null) => (n === null ? "" : n < 0 ? `△${(-n).toLocaleString("ja-JP")}` : n.toLocaleString("ja-JP"));
@@ -16,11 +17,12 @@ const jpDate = (d: string) => {
   return `${era}年${m}月${day}日`;
 };
 
-function Cells({ line }: { line?: FsLine }) {
-  if (!line) return <><td /><td /></>;
+function Cells({ line, sole }: { line?: FsLine; sole?: boolean }) {
+  if (!line) return sole ? <><td /><td /><td /></> : <><td /><td /></>;
   return (
     <>
       <td className={"fs-label fs-" + line.kind} style={{ paddingLeft: 6 + line.level * 16 }}>{line.label}</td>
+      {sole && <td className={"num fs-" + line.kind}>{line.kind === "heading" ? "" : money(line.opening ?? null)}</td>}
       <td className={"num fs-" + line.kind}>{money(line.amount)}</td>
     </>
   );
@@ -37,9 +39,11 @@ function alignBottom(left: FsLine[], right: FsLine[]): [(FsLine | undefined)[], 
 }
 
 export default function FinancialStatements({ client, version }: { client: Client; version: number }) {
-  const fy = fiscalRange(client.fiscal_end_month);
-  const [from, setFrom] = useState(client.period_from || fy.from);
-  const [to, setTo] = useState(client.period_to || fy.to);
+  const sole = client.kind === "個人";
+  const LABEL = sole ? SOLE_LABEL : DOC_LABEL;
+  const fy = clientPeriod(client);
+  const [from, setFrom] = useState(fy.from);
+  const [to, setTo] = useState(fy.to);
   const [doc, setDoc] = useState<Doc>("bs");
   const [taxView, setTaxView] = useState<TaxView>("settings");
   const [data, setData] = useState<Statements | null>(null);
@@ -62,8 +66,8 @@ export default function FinancialStatements({ client, version }: { client: Clien
     <div>
       <div className="no-print">
         <div className="row" style={{ alignItems: "center", marginBottom: 8 }}>
-          {(Object.keys(DOC_LABEL) as Doc[]).map((d) => (
-            <button key={d} className={doc === d ? "toggle on" : "toggle"} onClick={() => setDoc(d)}>{DOC_LABEL[d]}</button>
+          {(Object.keys(LABEL) as Doc[]).map((d) => (
+            <button key={d} className={doc === d ? "toggle on" : "toggle"} onClick={() => setDoc(d)}>{LABEL[d]}</button>
           ))}
           <span style={{ flex: 1 }} />
           <button onClick={() => window.print()}>印刷 / PDF保存</button>
@@ -91,15 +95,15 @@ export default function FinancialStatements({ client, version }: { client: Clien
             </ul>
           </div>
         )}
-        {client.kind === "個人" && (
-          <div className="banner warn">個人事業主の青色申告決算書の様式には対応していません(法人の決算書の様式で表示しています)。</div>
+        {sole && (
+          <div className="banner">個人事業主用の表示です(青色申告決算書の損益計算書・貸借対照表の形)。税務署への提出用の様式そのものではありません。月別売上・減価償却費の計算・青色申告特別控除の適用は未対応です。</div>
         )}
       </div>
 
       {data && (
         <div className="tb-sheet fs-sheet">
           <div className="tb-company">{client.name}</div>
-          <div className="tb-title" style={{ width: doc === "sga" ? 360 : 200 }}>{DOC_LABEL[doc]}</div>
+          <div className="tb-title" style={{ width: sole ? 420 : doc === "sga" ? 360 : 200 }}>{LABEL[doc]}</div>
           <div className="tb-subtitle">
             {doc === "bs" ? `${jpDate(to)}現在` : `自 ${jpDate(from)} 至 ${jpDate(to)}`}
           </div>
@@ -110,12 +114,20 @@ export default function FinancialStatements({ client, version }: { client: Clien
 
           {doc === "bs" && bs && (
             <table className="fs fs-bs">
+              {sole && (
+                <thead>
+                  <tr>
+                    <th /><th className="num">期首</th><th className="num">期末</th><td className="fs-gap" />
+                    <th /><th className="num">期首</th><th className="num">期末</th>
+                  </tr>
+                </thead>
+              )}
               <tbody>
                 {bs[0].map((l, i) => (
                   <tr key={i}>
-                    <Cells line={l} />
+                    <Cells line={l} sole={sole} />
                     <td className="fs-gap" />
-                    <Cells line={bs[1][i]} />
+                    <Cells line={bs[1][i]} sole={sole} />
                   </tr>
                 ))}
               </tbody>

@@ -13,6 +13,8 @@ export type Row = {
   bal: number; // 期間残高
   ratio: number | null; // 構成比(%)
   ratioEligible: boolean;
+  /** 前期比較: 前期の期間残高(比較しないときは undefined) */
+  prev?: number;
   /** 科目行: 科目のID。補助科目があるとき hasSubs が true */
   accountId?: number;
   hasSubs?: boolean;
@@ -20,8 +22,8 @@ export type Row = {
   parent?: number;
 };
 
-type Cols = { pre: number; dr: number; cr: number; bal: number; preNet: number; balNet: number };
-const zero = (): Cols => ({ pre: 0, dr: 0, cr: 0, bal: 0, preNet: 0, balNet: 0 });
+type Cols = { pre: number; dr: number; cr: number; bal: number; preNet: number; balNet: number; cmp: number; cmpNet: number };
+const zero = (): Cols => ({ pre: 0, dr: 0, cr: 0, bal: 0, preNet: 0, balNet: 0, cmp: 0, cmpNet: 0 });
 const addCols = (a: Cols, b: Cols): Cols => ({
   pre: a.pre + b.pre,
   dr: a.dr + b.dr,
@@ -29,8 +31,10 @@ const addCols = (a: Cols, b: Cols): Cols => ({
   bal: a.bal + b.bal,
   preNet: a.preNet + b.preNet,
   balNet: a.balNet + b.balNet,
+  cmp: a.cmp + b.cmp,
+  cmpNet: a.cmpNet + b.cmpNet,
 });
-const isZero = (c: Cols) => !(c.pre || c.dr || c.cr || c.bal);
+const isZero = (c: Cols) => !(c.pre || c.dr || c.cr || c.bal || c.cmp);
 
 // ---- 勘定科目の貸借区分 ----
 const BS_DEBIT = new Set([
@@ -47,7 +51,7 @@ function colsFrom(r: Pick<TbRow, "pre_dr" | "pre_cr" | "dr" | "cr">, nature: Nat
   const pre = nature === "dr" ? r.pre_dr - r.pre_cr : r.pre_cr - r.pre_dr;
   const bal = pre + (nature === "dr" ? r.dr - r.cr : r.cr - r.dr);
   const sign = nature === "cr" ? 1 : -1; // 「貸方を正」とした損益(利益)計算用
-  return { pre, dr: r.dr, cr: r.cr, bal, preNet: sign * pre, balNet: sign * bal };
+  return { pre, dr: r.dr, cr: r.cr, bal, preNet: sign * pre, balNet: sign * bal, cmp: 0, cmpNet: 0 };
 }
 
 type Agg = {
@@ -125,12 +129,18 @@ type Ctx = {
   byCat: Map<string, Agg[]>;
   used: Set<number>;
   data: TrialBalanceData;
-  running: { preNet: number; balNet: number; flow: number };
+  running: { preNet: number; balNet: number; flow: number; cmpNet: number };
+  prior: TrialBalanceData | null;
 };
 type Rendered = { rows: Row[]; cols: Cols; shown: boolean };
 
-const mkRow = (kind: Row["kind"], label: string, c: Pick<Cols, "pre" | "dr" | "cr" | "bal">, eligible: boolean): Row => ({
-  kind, label, depth: 0, pre: c.pre, dr: c.dr, cr: c.cr, bal: c.bal, ratio: null, ratioEligible: eligible,
+const mkRow = (
+  kind: Row["kind"],
+  label: string,
+  c: Pick<Cols, "pre" | "dr" | "cr" | "bal"> & { cmp?: number },
+  eligible: boolean,
+): Row => ({
+  kind, label, depth: 0, pre: c.pre, dr: c.dr, cr: c.cr, bal: c.bal, ratio: null, ratioEligible: eligible, prev: c.cmp,
 });
 
 /** 「【流動資産合計】」→「流動資産」のように、合計行の名前から区分の見出しを作る */
@@ -154,7 +164,13 @@ function renderCat(node: CatNode, ctx: Ctx): Rendered {
       bal: pre + own.cr - own.dr + pp,
       preNet: 0,
       balNet: 0,
+      cmp: own.cmp,
+      cmpNet: 0,
     };
+    if (ctx.prior) {
+      const q = ctx.prior;
+      cols.cmp += q.prior_profit + q.ytd_pre_profit + q.period_profit;
+    }
     if (!isZero(cols)) {
       rows.push(mkRow("account", "繰越利益剰余金", cols, true));
       sum = addCols(sum, cols);
@@ -212,21 +228,27 @@ function renderNode(node: Node, ctx: Ctx): Rendered {
     return { rows, cols: sum, shown: any || !!node.always };
   }
   // 利益行: ここまでの各項目の累計(貸方−借方)。プラスは貸方、マイナスは借方に表示
-  const { preNet, balNet, flow } = ctx.running;
+  const { preNet, balNet, flow, cmpNet } = ctx.running;
   const row = mkRow(
     "profit",
     node.label,
-    { pre: preNet, dr: flow < 0 ? -flow : 0, cr: flow > 0 ? flow : 0, bal: balNet },
+    { pre: preNet, dr: flow < 0 ? -flow : 0, cr: flow > 0 ? flow : 0, bal: balNet, cmp: cmpNet },
     true
   );
   return { rows: [row], cols: zero(), shown: true };
 }
 
-export function buildTrialBalance(report: Report, data: TrialBalanceData): Row[] {
+/** prior を渡すと、前期(同じ期間の1年前)の期間残高を `prev` に入れる */
+export function buildTrialBalance(report: Report, data: TrialBalanceData, prior: TrialBalanceData | null = null): Row[] {
   const aggs = new Map<number, Agg>();
-  for (const r of data.rows) {
+  const all: { r: TbRow; isPrior: boolean }[] = [
+    ...data.rows.map((r) => ({ r, isPrior: false })),
+    ...(prior ? prior.rows.map((r) => ({ r, isPrior: true })) : []),
+  ];
+  for (const { r, isPrior } of all) {
     if (r.report !== report) continue;
-    const cols = colsFrom(r, natureOf(report, r.category));
+    let cols = colsFrom(r, natureOf(report, r.category));
+    if (isPrior) cols = { ...zero(), cmp: cols.bal, cmpNet: cols.balNet };
     let a = aggs.get(r.account_id);
     if (!a) {
       a = { id: r.account_id, name: r.name, category: r.category, sort: r.sort_order, total: zero(), subs: [] };
@@ -241,7 +263,7 @@ export function buildTrialBalance(report: Report, data: TrialBalanceData): Row[]
     .forEach((a) => byCat.set(a.category, [...(byCat.get(a.category) ?? []), a]));
 
   // 繰越利益剰余金は科目の動きがなくても損益の繰越分を表示する必要がある
-  const ctx: Ctx = { byCat, used: new Set(), data, running: { preNet: 0, balNet: 0, flow: 0 } };
+  const ctx: Ctx = { byCat, used: new Set(), data, running: { preNet: 0, balNet: 0, flow: 0, cmpNet: 0 }, prior };
   const out: Row[] = [];
   const tops = report === "貸借対照表" ? BS_LAYOUT : PL_LAYOUT;
   const results: Rendered[] = [];
@@ -253,6 +275,7 @@ export function buildTrialBalance(report: Report, data: TrialBalanceData): Row[]
     if (node.t !== "profit") {
       ctx.running.preNet += r.cols.preNet;
       ctx.running.balNet += r.cols.balNet;
+      ctx.running.cmpNet += r.cols.cmpNet;
       ctx.running.flow += r.cols.cr - r.cols.dr;
     }
   }

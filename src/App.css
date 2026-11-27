@@ -84,6 +84,7 @@ pre.answer { white-space: pre-wrap; background: #f0f4f8; padding: 12px; border-r
 .bar { flex: 1; min-height: 1px; border-radius: 2px 2px 0 0; }
 .bar.rev, .dot.rev { background: #2f6fb5; }
 .bar.exp, .dot.exp { background: #e08a3c; }
+.bar.prev, .dot.prev { background: #b8c2cc; }
 .dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0 4px 0 10px; }
 .chart-label { text-align: center; font-size: 11px; color: #52606d; padding-top: 2px; }
 

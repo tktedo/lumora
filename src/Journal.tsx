@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { api, type Account, type Client, type Entry, type EntryLine, type Side, type TaxCode } from "./api";
-import { fiscalRange, isTaxable, sideLabel, TAX_CODES, taxLabel, yen } from "./util";
+import { fiscalRange, isTaxable, prevDay, sideLabel, TAX_CODES, taxLabel, yen } from "./util";
 
 type Props = {
   client: Client;
@@ -55,7 +55,12 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
     const min = amountMin === "" ? null : Number(amountMin);
     const max = amountMax === "" ? null : Number(amountMax);
     return entries
-      .filter((e) => (!from || e.date >= from) && (!to || e.date <= to))
+      .filter((e) =>
+        e.source === "ics_opening"
+          // 開始残高の仕訳は、表示している期間の期首のもの(開始日の前日付け)だけを出す。次の期の開始残高は、この期の仕訳ではない
+          ? !from || e.date === prevDay(from)
+          : (!from || e.date >= from) && (!to || e.date <= to),
+      )
       .filter((e) => !accountId || e.lines.some((l) => String(l.account_id) === accountId))
       .filter((e) => !debitId || e.lines.some((l) => l.side === "debit" && String(l.account_id) === debitId))
       .filter((e) => !creditId || e.lines.some((l) => l.side === "credit" && String(l.account_id) === creditId))

@@ -1,6 +1,7 @@
 //! 証憑(領収書・請求書・精算書・取引データなど)の自動仕訳。
 //! 顧問先ごとの保存先フォルダを定期的に巡回し、新しいPDF・画像・CSVをClaudeで読み取って、
 //! 確認待ちの仕訳(複合仕訳を含む)を作る。仕訳を作る処理の本体は engine.rs。
+//! 設定で「ローカル(Ollama)」を選んだときは、Claudeの代わりに local_llm.rs を使う。
 
 use crate::db::{Account, Db, SubAccount};
 use crate::engine;
@@ -119,9 +120,22 @@ pub async fn run_cycle(app: &AppHandle) -> Result<(), String> {
         .unwrap()
         .list()
         .map_err(|e| e.to_string())?;
+    // 0) LumoraStorage の資料を、表紙で顧問先ごとに振り分ける(各顧問先の「未処理」フォルダへ)
+    let mut changed = false;
+    if let Some(dir) = state.storage_dir() {
+        let list = clients.clone();
+        if let Ok(sum) = tokio::task::spawn_blocking(move || crate::intake::run(&dir, &list)).await {
+            if sum.files > 0 {
+                changed = true;
+            }
+            *state.last_intake.lock().unwrap() = Some(sum);
+        }
+    }
     let api_key = get_api_key();
     let model = state.model();
-    let mut changed = false;
+    // 使用するAI(設定で切り替え): Claude API か、このPCのOllama
+    let use_local = state.provider() == "local";
+    let local_model = state.local_model();
     let mut halted: Option<String> = None;
 
     'outer: for c in clients {
@@ -150,8 +164,10 @@ pub async fn run_cycle(app: &AppHandle) -> Result<(), String> {
             }
         }
 
-        // 2) 未処理の証憑を仕訳化(APIキー未設定なら登録のみ)
-        let Some(key) = api_key.as_deref() else { continue };
+        // 2) 未処理の証憑を仕訳化(Claudeを使う設定で、APIキー未設定なら登録のみ)
+        if !use_local && api_key.is_none() {
+            continue;
+        }
         let pending = db.pending_evidences().unwrap_or_default();
         if pending.is_empty() {
             continue;
@@ -191,7 +207,17 @@ pub async fn run_cycle(app: &AppHandle) -> Result<(), String> {
                 continue;
             }
 
-            match engine::analyze(key, &model, &c.name, &ctx, &ext, &name, &bytes).await {
+            let (result, usage) = if use_local {
+                (crate::local_llm::analyze(&local_model, &c.name, &ctx, &ext, &name, &bytes).await, None)
+            } else {
+                let key = api_key.as_deref().unwrap_or_default();
+                engine::analyze(key, &model, &c.name, &ctx, &ext, &name, &bytes).await
+            };
+            // 費用の記録(仕訳にできなかった呼び出しも含む)
+            if let Some(u) = usage {
+                let _ = db.record_usage(id, &model, &u);
+            }
+            match result {
                 // 見積書・注文書など、仕訳にしない書類は、エラーではなく「対象外」にする(理由を残す)
                 Ok(proposal) if !proposal.is_document => {
                     let _ = db.set_evidence_status(id, "skipped", Some(&hash), Some(&proposal.summary), None);

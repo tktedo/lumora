@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type ClientKind = "法人" | "個人";
+export type Software = "" | "mf" | "ics" | "none";
 
 export type Client = {
   id: number;
@@ -8,11 +9,34 @@ export type Client = {
   kind: ClientKind;
   fiscal_end_month: number;
   evidence_dir: string;
+  /** 顧問先ID(資料の表紙のQRコードの番号)。空なら振り分けの対象外 */
+  client_code: string;
+  /** 使っている会計ソフト。空は未設定 */
+  software: Software;
   /** 仕訳を入力できる期間(会計期間)。空なら制限なし */
   period_from: string;
   period_to: string;
 };
 export type NewClient = Omit<Client, "id">;
+
+export type IntakeSummary = {
+  files: number;
+  pages: number;
+  per_client: [string, number][];
+  unsorted_pages: number;
+  notes: string[];
+};
+export type CarryPreview = {
+  new_from: string;
+  new_to: string;
+  profit: number;
+  lines: number;
+  equity_account: string;
+  opening_exists: boolean;
+  unconfirmed: number;
+  warnings: string[];
+};
+export type StorageStatus = { dir: string; unsorted: number; last: IntakeSummary | null };
 
 /** 消費税の税区分 */
 export type TaxCode =
@@ -247,11 +271,22 @@ export type MfOpeningPreview = {
   existing: boolean;
 };
 export type OpeningImportResult = { lines: number; total: number; replaced: boolean };
+export type PriorImportResult = {
+  rows: number;
+  date_from: string;
+  date_to: string;
+  accounts: number;
+  unmapped: string[];
+  errors: string[];
+};
+export type PriorStatus = { rows: number; month_from: string; month_to: string };
 export type FsLine = {
   label: string;
   amount: number | null;
   kind: "heading" | "item" | "subtotal" | "total";
   level: number;
+  /** 個人事業主の貸借対照表の期首の金額 */
+  opening?: number | null;
 };
 export type Statements = {
   bs_left: FsLine[];
@@ -265,7 +300,15 @@ export type Statements = {
   warnings: string[];
 };
 export type ExportResult = { entries: number; rows: number; warnings: string[] };
-export type ProcessorStatus = { has_api_key: boolean; model: string; last_error: string | null };
+/** provider: 使用するAI("claude" = Claude API / "local" = このPCのOllama) */
+export type Provider = "claude" | "local";
+export type ProcessorStatus = {
+  has_api_key: boolean;
+  model: string;
+  provider: Provider;
+  local_model: string;
+  last_error: string | null;
+};
 
 export const api = {
   listClients: () => invoke<Client[]>("list_clients"),
@@ -307,6 +350,13 @@ export const api = {
     invoke<number>("add_ics_accounts", { clientId, items }),
   importIcsJournal: (clientId: number, path: string, replace: boolean, until?: string) =>
     invoke<JournalImportResult>("import_ics_journal", { clientId, path, replace, until: until || null }),
+  importIcsPrior: (clientId: number, path: string) => invoke<PriorImportResult>("import_ics_prior", { clientId, path }),
+  priorYearStatus: (clientId: number) => invoke<PriorStatus>("prior_year_status", { clientId }),
+  clearPriorYear: (clientId: number) => invoke<number>("clear_prior_year", { clientId }),
+  priorYearTrialBalance: (clientId: number, from: string, to: string) =>
+    invoke<TrialBalanceData>("prior_year_trial_balance", { clientId, from, to }),
+  priorYearMonthly: (clientId: number, from: string, to: string) =>
+    invoke<MonthRow[]>("prior_year_monthly", { clientId, from, to }),
   icsOpeningPreview: (clientId: number, path: string, usePrevious: boolean) =>
     invoke<OpeningPreview>("ics_opening_preview", { clientId, path, usePrevious }),
   importIcsOpening: (clientId: number, path: string, usePrevious: boolean, replace: boolean) =>
@@ -351,13 +401,24 @@ export const api = {
   retryEvidence: (clientId: number, id: number) => invoke<void>("retry_evidence", { clientId, id }),
   /** この証憑から作った未確定の仕訳を消して、処理待ちに戻す(消した仕訳の数を返す) */
   reprocessEvidence: (clientId: number, id: number) => invoke<number>("reprocess_evidence", { clientId, id }),
+  carryPreview: (clientId: number) => invoke<CarryPreview>("carry_preview", { clientId }),
+  carryForward: (clientId: number) => invoke<CarryPreview>("carry_forward", { clientId }),
+  undoCarry: (clientId: number) => invoke<[string, string]>("undo_carry", { clientId }),
+  periodLock: (clientId: number) => invoke<string | null>("period_lock", { clientId }),
+  unlockPeriod: (clientId: number) => invoke<void>("unlock_period", { clientId }),
+  deleteClient: (id: number) => invoke<string>("delete_client", { id }),
   scanNow: () => invoke<void>("scan_now"),
+  storageStatus: () => invoke<StorageStatus>("storage_status"),
+  saveStorageDir: (dir: string) => invoke<void>("save_storage_dir", { dir }),
+  intakeNow: () => invoke<IntakeSummary>("intake_now"),
 
   dashboardOverview: (monthFrom: string, monthTo: string) =>
     invoke<ClientOverview[]>("dashboard_overview", { monthFrom, monthTo }),
   processorStatus: () => invoke<ProcessorStatus>("processor_status"),
   saveApiKey: (key: string) => invoke<void>("save_api_key", { key }),
   saveModel: (model: string) => invoke<void>("save_model", { model }),
+  saveProvider: (provider: Provider, localModel: string) =>
+    invoke<void>("save_provider", { provider, localModel }),
   askClaude: (clientId: number, question: string) =>
     invoke<string>("ask_claude", { clientId, question }),
 };

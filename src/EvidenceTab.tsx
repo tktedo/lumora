@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { api, type Client, type EvalReport, type Evidence } from "./api";
 import { yen } from "./util";
-import { pickFolder } from "./ClientForm";
 
 type Props = {
   client: Client;
@@ -21,34 +20,15 @@ const STATUS_LABEL: Record<Evidence["status"], string> = {
   skipped: "対象外",
 };
 
-export default function EvidenceTab({ client, evidences, onReload, onClientUpdated, onOpenSettings }: Props) {
+export default function EvidenceTab({ client, evidences, onReload, onOpenSettings }: Props) {
   const [hasKey, setHasKey] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState("");
-  // この顧問先の処理ルール(Claudeへの指示)
-  const [rules, setRules] = useState("");
-  const [rulesSaved, setRulesSaved] = useState("");
-  const [rulesMsg, setRulesMsg] = useState("");
   // 正解(MFの仕訳)との照合
   const [evalFrom, setEvalFrom] = useState(client.period_from);
   const [evalTo, setEvalTo] = useState(client.period_to);
   const [report, setReport] = useState<EvalReport | null>(null);
   const [evalBusy, setEvalBusy] = useState(false);
-
-  useEffect(() => {
-    api.getClientRules(client.id).then((r) => { setRules(r); setRulesSaved(r); }).catch(() => {});
-  }, [client.id]);
-
-  const saveRules = async () => {
-    setRulesMsg("");
-    try {
-      await api.saveClientRules(client.id, rules);
-      setRulesSaved(rules.trim());
-      setRulesMsg("保存しました。次に処理する証憑から、反映されます。");
-    } catch (e) {
-      setRulesMsg(String(e));
-    }
-  };
 
   const runEvaluate = async () => {
     setError("");
@@ -80,26 +60,8 @@ export default function EvidenceTab({ client, evidences, onReload, onClientUpdat
   const pct = (a: number, b: number) => (b === 0 ? "-" : `${((a / b) * 100).toFixed(1)}%`);
 
   useEffect(() => {
-    api.processorStatus().then((s) => setHasKey(s.has_api_key)).catch(() => {});
+    api.processorStatus().then((s) => setHasKey(s.provider === "local" || s.has_api_key)).catch(() => {});
   }, [evidences]);
-
-  const changeFolder = async () => {
-    const dir = await pickFolder();
-    if (!dir) return;
-    try {
-      await api.updateClient(client.id, {
-        name: client.name,
-        kind: client.kind,
-        fiscal_end_month: client.fiscal_end_month,
-        evidence_dir: dir,
-        period_from: client.period_from,
-        period_to: client.period_to,
-      });
-      await onClientUpdated();
-    } catch (e) {
-      setError(String(e));
-    }
-  };
 
   const scan = async () => {
     setScanning(true);
@@ -122,7 +84,7 @@ export default function EvidenceTab({ client, evidences, onReload, onClientUpdat
         </div>
       )}
       <p>
-        証憑の保存先: <code>{client.evidence_dir}</code> <button onClick={changeFolder}>変更…</button>
+        証憑の保存先: <code>{client.evidence_dir}</code>(変更は「事業所設定」で)
       </p>
       <p className="sub">
         このフォルダ(サブフォルダ含む)にPDF・画像(png/jpg/gif/webp)・CSV・テキストを置くと、アプリを開いている間は約10秒ごとに検出して自動で仕訳します。
@@ -135,25 +97,6 @@ export default function EvidenceTab({ client, evidences, onReload, onClientUpdat
         <button onClick={onReload}>表示を更新</button>
       </div>
       {error && <div className="error">{error}</div>}
-
-      <details style={{ margin: "14px 0" }}>
-        <summary><b>この顧問先の処理ルール</b>(証憑から仕訳を作るときに、Claudeへ渡す指示)</summary>
-        <p className="sub" style={{ marginTop: 6 }}>
-          この顧問先に固有の決まりごとを、箇条書きで書きます。例: 「楽天トラベル・じゃらん・一休の売上は、月末日付で、売掛金/売上高(宿泊)」「手数料は支払手数料(各社のクレジット・手数料の補助科目)」「給与は、賃金台帳の値」。
-          過去の仕訳の「いつものやり方」は、自動で参照するので、ここには、過去の仕訳に現れない決まりを書いてください。
-        </p>
-        <textarea
-          value={rules}
-          onChange={(e) => { setRules(e.target.value); setRulesMsg(""); }}
-          rows={8}
-          style={{ width: "100%", boxSizing: "border-box" }}
-          placeholder="- OTA(楽天トラベル・じゃらん・一休)の売上は、精算書の対象月の月末日付で計上する&#10;- ..."
-        />
-        <div className="row" style={{ alignItems: "center" }}>
-          <button onClick={saveRules} disabled={rules.trim() === rulesSaved}>ルールを保存</button>
-          {rulesMsg && <span className="sub">{rulesMsg}</span>}
-        </div>
-      </details>
 
       <details style={{ margin: "14px 0" }}>
         <summary><b>正解との照合</b>(証憑から作った仕訳を、MFの仕訳と比べる)</summary>

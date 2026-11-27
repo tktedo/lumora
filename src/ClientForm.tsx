@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { ClientKind, NewClient } from "./api";
+import type { ClientKind, NewClient, Software } from "./api";
 import { fiscalRange } from "./util";
 
 type Props = {
@@ -20,6 +20,8 @@ export default function ClientForm({ initial, submitLabel, onSubmit, onCancel }:
   const [kind, setKind] = useState<ClientKind>(initial?.kind ?? "法人");
   const [month, setMonth] = useState(initial?.fiscal_end_month ?? 3);
   const [dir, setDir] = useState(initial?.evidence_dir ?? "");
+  const [code, setCode] = useState(initial?.client_code ?? "");
+  const [software, setSoftware] = useState<Software>(initial?.software ?? "");
   const defaultPeriod = fiscalRange(initial?.fiscal_end_month ?? 3);
   const [periodFrom, setPeriodFrom] = useState(initial?.period_from ?? defaultPeriod.from);
   const [periodTo, setPeriodTo] = useState(initial?.period_to ?? defaultPeriod.to);
@@ -40,6 +42,8 @@ export default function ClientForm({ initial, submitLabel, onSubmit, onCancel }:
         kind,
         fiscal_end_month: kind === "個人" ? 12 : month,
         evidence_dir: dir,
+        client_code: code.trim(),
+        software,
         period_from: periodFrom,
         period_to: periodTo,
       });
@@ -71,6 +75,15 @@ export default function ClientForm({ initial, submitLabel, onSubmit, onCancel }:
           </select>
         </div>
       </div>
+      <label>顧問先ID(資料の表紙のQRコードの番号。LumoraStorageの振り分けに使います)</label>
+      <input style={{ width: 160 }} inputMode="numeric" value={code} onChange={(e) => setCode(e.target.value)} placeholder="10034" />
+      <label>使っている会計ソフト</label>
+      <select value={software} onChange={(e) => setSoftware(e.target.value as Software)}>
+        <option value="">未設定</option>
+        <option value="mf">マネーフォワード クラウド会計</option>
+        <option value="ics">ICS</option>
+        <option value="none">Lumoraのみ</option>
+      </select>
       <label>会計期間(この期間の日付の仕訳だけ入力できます)</label>
       <div className="row" style={{ alignItems: "center" }}>
         <input type="date" value={periodFrom} onChange={(e) => setPeriodFrom(e.target.value)} />

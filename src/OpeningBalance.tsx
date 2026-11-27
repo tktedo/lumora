@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { api, type Account, type Client, type Entry, type SubAccount } from "./api";
-import { yen } from "./util";
+import { prevDay, yen } from "./util";
 
 type Props = {
   client: Client;
@@ -16,14 +16,6 @@ const ASSET_CATS = new Set([
   "有形固定資産", "無形固定資産", "投資その他の資産", "繰延資産",
 ]);
 
-/** 期首日の前日 */
-function prevDay(date: string): string {
-  const [y, m, d] = date.split("-").map(Number);
-  const t = new Date(y, m - 1, d - 1);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())}`;
-}
-
 const keyOf = (accountId: number, subId: number | null) => `${accountId}:${subId ?? 0}`;
 
 /**
@@ -32,7 +24,8 @@ const keyOf = (accountId: number, subId: number | null) => `${accountId}:${subId
  * 保存すると、期首日の前日付けの1本の確定済み仕訳になる(すでにあれば置き換える)。
  */
 export default function OpeningBalance({ client, accounts, subs, entries, onChanged }: Props) {
-  const existing = entries.find((e) => e.source === "ics_opening") ?? null;
+  // 開始残高は会計期間ごとに1本(期首日の前日付け)。いまの会計期間のものを探す
+  const existing = (client.period_from ? entries.find((e) => e.source === "ics_opening" && e.date === prevDay(client.period_from)) : undefined) ?? null;
   const [values, setValues] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");

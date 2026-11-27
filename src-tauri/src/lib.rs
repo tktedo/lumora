@@ -1,7 +1,10 @@
+mod carry;
 mod db;
 mod engine;
 mod evaluate;
 mod ics;
+mod intake;
+mod local_llm;
 mod mf;
 mod mf_journal;
 mod mf_opening;
@@ -16,19 +19,31 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 pub struct AppState {
     pub data_dir: PathBuf,
     pub registry: Mutex<Registry>,
     pub cycle_lock: tokio::sync::Mutex<()>,
     pub last_error: Mutex<Option<String>>,
+    /// 直近の振り分け(LumoraStorage)の結果
+    pub last_intake: Mutex<Option<intake::IntakeSummary>>,
 }
 
 impl AppState {
     /// 顧問先ごとのDBファイル: <アプリデータ>/clients/<顧問先ID>/kaikei.sqlite3
     pub fn client_db_path(&self, id: i64) -> PathBuf {
         self.data_dir.join("clients").join(id.to_string()).join("kaikei.sqlite3")
+    }
+
+    /// LumoraStorage(資料の置き場)。未設定なら None
+    pub fn storage_dir(&self) -> Option<PathBuf> {
+        self.registry
+            .lock()
+            .unwrap()
+            .get_setting("storage_dir")
+            .filter(|d| !d.trim().is_empty())
+            .map(PathBuf::from)
     }
 
     /// 使用するモデル(設定画面で変更可。未設定なら既定値)
@@ -39,6 +54,24 @@ impl AppState {
             .get_setting("model")
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| processor::DEFAULT_MODEL.to_string())
+    }
+
+    /// 使用するAI: "claude"(Claude API)または "local"(このPCのOllama)。未設定なら Claude
+    pub fn provider(&self) -> String {
+        match self.registry.lock().unwrap().get_setting("provider").as_deref() {
+            Some("local") => "local".to_string(),
+            _ => "claude".to_string(),
+        }
+    }
+
+    /// ローカル(Ollama)で使うモデル。未設定なら既定値
+    pub fn local_model(&self) -> String {
+        self.registry
+            .lock()
+            .unwrap()
+            .get_setting("local_model")
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| local_llm::DEFAULT_LOCAL_MODEL.to_string())
     }
 
     /// 顧問先の決算月(事業年度の判定に使う)
@@ -157,6 +190,7 @@ async fn delete_entry(state: State<'_, AppState>, client_id: i64, id: i64) -> Re
     if db.is_confirmed(id).map_err(|e| e.to_string())? {
         return Err("確定済みの仕訳は削除できません。先に「確定解除」してください".into());
     }
+    db.check_entry_unlocked(id)?;
     db.delete_entry(id).map_err(|e| e.to_string())
 }
 
@@ -168,7 +202,9 @@ async fn confirm_entries(state: State<'_, AppState>, client_id: i64, ids: Vec<i6
 
 #[tauri::command]
 async fn unconfirm_entry(state: State<'_, AppState>, client_id: i64, id: i64) -> Result<(), String> {
-    state.open_db(client_id)?.unconfirm_entry(id).map_err(|e| e.to_string())
+    let db = state.open_db(client_id)?;
+    db.check_entry_unlocked(id)?;
+    db.unconfirm_entry(id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -418,6 +454,49 @@ async fn import_ics_journal(
     ics::journal::import_journal(&state.open_db(client_id)?, &client, &text, replace, until.as_deref())
 }
 
+/// 前期のICSの仕訳CSVを、前期比較用に取り込む(仕訳には入れない。損益科目を月ごとに集計して保存する)
+#[tauri::command]
+async fn import_ics_prior(
+    state: State<'_, AppState>,
+    client_id: i64,
+    path: String,
+) -> Result<ics::journal::PriorImportResult, String> {
+    let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
+    ics::journal::import_prior(&state.open_db(client_id)?, &text)
+}
+
+#[tauri::command]
+async fn prior_year_status(state: State<'_, AppState>, client_id: i64) -> Result<ics::journal::PriorStatus, String> {
+    state.open_db(client_id)?.prior_status().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_prior_year(state: State<'_, AppState>, client_id: i64) -> Result<usize, String> {
+    state.open_db(client_id)?.clear_prior().map_err(|e| e.to_string())
+}
+
+/// 今期の期間に対応する前期(1年前)の損益
+#[tauri::command]
+async fn prior_year_trial_balance(
+    state: State<'_, AppState>,
+    client_id: i64,
+    from: String,
+    to: String,
+) -> Result<TrialBalance, String> {
+    state.open_db(client_id)?.prior_trial_balance(&from, &to).map_err(|e| e.to_string())
+}
+
+/// 前期の月別の収益・費用(月は今期の年に直して返す)
+#[tauri::command]
+async fn prior_year_monthly(
+    state: State<'_, AppState>,
+    client_id: i64,
+    from: String,
+    to: String,
+) -> Result<Vec<MonthRow>, String> {
+    state.open_db(client_id)?.prior_monthly(&from, &to).map_err(|e| e.to_string())
+}
+
 /// 開始残高(ICSの試算表の貸借対照表)の内容確認
 #[tauri::command]
 async fn ics_opening_preview(
@@ -532,8 +611,11 @@ async fn financial_statements(
     to: String,
     tax_view: String,
 ) -> Result<statements::Statements, String> {
-    let fem = state.fiscal_end_month(client_id)?;
-    statements::build(&state.open_db(client_id)?, &from, &to, fem, db::TaxView::parse(&tax_view))
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    statements::build_for(
+        &state.open_db(client_id)?, &from, &to, client.fiscal_end_month,
+        db::TaxView::parse(&tax_view), client.kind == "個人",
+    )
 }
 
 /// 確定済みの仕訳をマネーフォワード クラウド会計の仕訳インポートCSV(Shift-JIS)として書き出す
@@ -571,6 +653,120 @@ async fn export_ics(
     let (bytes, result) = ics::build_export(&state.open_db(client_id)?, &client, &from, &to)?;
     std::fs::write(&path, bytes).map_err(|e| format!("ファイルを書き込めません: {e}"))?;
     Ok(result)
+}
+
+#[derive(Serialize)]
+struct StorageStatus {
+    dir: String,
+    /// 振り分け不能に残っているページ数
+    unsorted: usize,
+    last: Option<intake::IntakeSummary>,
+}
+
+#[tauri::command]
+async fn storage_status(state: State<'_, AppState>) -> Result<StorageStatus, String> {
+    let dir = state.storage_dir();
+    Ok(StorageStatus {
+        unsorted: dir.as_deref().map(intake::unsorted_count).unwrap_or(0),
+        dir: dir.map(|d| d.to_string_lossy().to_string()).unwrap_or_default(),
+        last: state.last_intake.lock().unwrap().clone(),
+    })
+}
+
+#[tauri::command]
+async fn save_storage_dir(state: State<'_, AppState>, dir: String) -> Result<(), String> {
+    let dir = dir.trim();
+    if !dir.is_empty() && !std::path::Path::new(dir).is_dir() {
+        return Err("フォルダが見つかりません".into());
+    }
+    state.registry.lock().unwrap().set_setting("storage_dir", dir)
+}
+
+/// LumoraStorage の資料を、今すぐ顧問先ごとに振り分ける(証憑の仕訳化はしない)
+#[tauri::command]
+async fn intake_now(app: AppHandle) -> Result<intake::IntakeSummary, String> {
+    let state = app.state::<AppState>();
+    let _guard = state.cycle_lock.lock().await;
+    let dir = state.storage_dir().ok_or("LumoraStorageのフォルダが未設定です")?;
+    let clients = state.registry.lock().unwrap().list().map_err(|e| e.to_string())?;
+    let sum = tokio::task::spawn_blocking(move || intake::run(&dir, &clients)).await.map_err(|e| e.to_string())?;
+    *state.last_intake.lock().unwrap() = Some(sum.clone());
+    let _ = app.emit("evidence-updated", ());
+    Ok(sum)
+}
+
+// ---------- 年度繰越・期の締め ----------
+
+#[tauri::command]
+async fn carry_preview(state: State<'_, AppState>, client_id: i64) -> Result<carry::CarryPreview, String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    carry::preview(&state.open_db(client_id)?, &client)
+}
+
+/// 年度繰越: 次の期の開始残高を作り、この期を締めて、会計期間を次の期に進める
+#[tauri::command]
+async fn carry_forward(state: State<'_, AppState>, client_id: i64) -> Result<carry::CarryPreview, String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    let p = carry::run(&state.open_db(client_id)?, &client)?;
+    state.registry.lock().unwrap().update(
+        client_id,
+        &registry::NewClient {
+            name: client.name,
+            kind: client.kind,
+            fiscal_end_month: client.fiscal_end_month,
+            evidence_dir: client.evidence_dir,
+            client_code: client.client_code,
+            software: client.software,
+            period_from: p.new_from.clone(),
+            period_to: p.new_to.clone(),
+        },
+    )?;
+    Ok(p)
+}
+
+/// 直近の年度繰越を取り消す(次の期の開始残高を消し、締めを戻し、会計期間を戻す)
+#[tauri::command]
+async fn undo_carry(state: State<'_, AppState>, client_id: i64) -> Result<(String, String), String> {
+    let client = state.registry.lock().unwrap().get(client_id)?;
+    let (from, to) = carry::undo(&state.open_db(client_id)?)?;
+    state.registry.lock().unwrap().update(
+        client_id,
+        &registry::NewClient {
+            name: client.name,
+            kind: client.kind,
+            fiscal_end_month: client.fiscal_end_month,
+            evidence_dir: client.evidence_dir,
+            client_code: client.client_code,
+            software: client.software,
+            period_from: from.clone(),
+            period_to: to.clone(),
+        },
+    )?;
+    Ok((from, to))
+}
+
+/// 締めた日付(この日付までの仕訳は変更できない)。締めていなければ None
+#[tauri::command]
+async fn period_lock(state: State<'_, AppState>, client_id: i64) -> Result<Option<String>, String> {
+    state.open_db(client_id)?.locked_through().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn unlock_period(state: State<'_, AppState>, client_id: i64) -> Result<(), String> {
+    state.open_db(client_id)?.set_locked_through(None).map_err(|e| e.to_string())
+}
+
+/// 顧問先を一覧から外す。データ(仕訳のDB)と証憑のファイルは消さずに残す
+#[tauri::command]
+async fn delete_client(state: State<'_, AppState>, id: i64) -> Result<String, String> {
+    let c = state.registry.lock().unwrap().get(id)?;
+    state.registry.lock().unwrap().delete(id)?;
+    Ok(format!(
+        "「{}」を一覧から外しました。仕訳のデータは {} に、証憑は {} に、そのまま残っています",
+        c.name,
+        state.client_db_path(id).parent().map(|p| p.display().to_string()).unwrap_or_default(),
+        c.evidence_dir
+    ))
 }
 
 /// 次の巡回を待たずに今すぐフォルダを確認して処理する
@@ -631,6 +827,9 @@ async fn dashboard_overview(
 struct ProcessorStatus {
     has_api_key: bool,
     model: String,
+    /// "claude" または "local"
+    provider: String,
+    local_model: String,
     last_error: Option<String>,
 }
 
@@ -639,6 +838,8 @@ async fn processor_status(state: State<'_, AppState>) -> Result<ProcessorStatus,
     Ok(ProcessorStatus {
         has_api_key: processor::get_api_key().is_some(),
         model: state.model(),
+        provider: state.provider(),
+        local_model: state.local_model(),
         last_error: state.last_error.lock().unwrap().clone(),
     })
 }
@@ -649,6 +850,28 @@ async fn save_model(state: State<'_, AppState>, model: String) -> Result<(), Str
         return Err("モデル名を入力してください".into());
     }
     state.registry.lock().unwrap().set_setting("model", model.trim())
+}
+
+/// 使用するAIを切り替える(Claude API ⇔ ローカルのOllama)
+#[tauri::command]
+async fn save_provider(state: State<'_, AppState>, provider: String, local_model: String) -> Result<(), String> {
+    let provider = match provider.as_str() {
+        "claude" | "local" => provider,
+        _ => return Err("使用するAIの指定が不正です".into()),
+    };
+    if provider == "local" && local_model.trim().is_empty() {
+        return Err("ローカルのモデル名を入力してください".into());
+    }
+    {
+        let reg = state.registry.lock().unwrap();
+        reg.set_setting("provider", &provider)?;
+        if !local_model.trim().is_empty() {
+            reg.set_setting("local_model", local_model.trim())?;
+        }
+    }
+    // 切り替えたら、前のAIでの停止理由は消す(次の巡回で改めて判定する)
+    *state.last_error.lock().unwrap() = None;
+    Ok(())
 }
 
 #[tauri::command]
@@ -667,8 +890,12 @@ async fn ask_claude(
     client_id: i64,
     question: String,
 ) -> Result<String, String> {
-    let api_key = processor::get_api_key()
-        .ok_or_else(|| "APIキーが未設定です。「設定」から登録してください".to_string())?;
+    let use_local = state.provider() == "local";
+    let api_key = if use_local {
+        String::new()
+    } else {
+        processor::get_api_key().ok_or_else(|| "APIキーが未設定です。「設定」から登録してください".to_string())?
+    };
     let client = state.registry.lock().unwrap().get(client_id)?;
     let model = state.model();
     let context = {
@@ -706,17 +933,19 @@ async fn ask_claude(
             .join("\n")
     };
 
+    let system = format!(
+        "あなたは日本の会計・税務に詳しいアシスタントです。顧問先「{}」の仕訳データに基づいて、簡潔に日本語で回答してください。",
+        client.name
+    );
+    let user = format!("【仕訳データ(新しい順・最大100件)】\n{}\n\n【質問】\n{}", context, question);
+    if use_local {
+        return local_llm::chat(&state.local_model(), &system, &user).await;
+    }
     let body = json!({
         "model": model,
         "max_tokens": 1024,
-        "system": format!(
-            "あなたは日本の会計・税務に詳しいアシスタントです。顧問先「{}」の仕訳データに基づいて、簡潔に日本語で回答してください。",
-            client.name
-        ),
-        "messages": [{
-            "role": "user",
-            "content": format!("【仕訳データ(新しい順・最大100件)】\n{}\n\n【質問】\n{}", context, question)
-        }]
+        "system": system,
+        "messages": [{ "role": "user", "content": user }]
     });
     let res = reqwest::Client::new()
         .post("https://api.anthropic.com/v1/messages")
@@ -747,6 +976,7 @@ pub fn run() {
                 registry: Mutex::new(registry),
                 cycle_lock: tokio::sync::Mutex::new(()),
                 last_error: Mutex::new(None),
+                last_intake: Mutex::new(None),
             });
 
             // バックグラウンドで証憑フォルダを巡回して自動仕訳する
@@ -790,6 +1020,11 @@ pub fn run() {
             ics_journal_preview,
             add_ics_accounts,
             import_ics_journal,
+            import_ics_prior,
+            prior_year_status,
+            clear_prior_year,
+            prior_year_trial_balance,
+            prior_year_monthly,
             ics_opening_preview,
             import_ics_opening,
             save_opening,
@@ -814,6 +1049,16 @@ pub fn run() {
             processor_status,
             save_api_key,
             save_model,
+            save_provider,
+            delete_client,
+            carry_preview,
+            carry_forward,
+            undo_carry,
+            period_lock,
+            unlock_period,
+            storage_status,
+            save_storage_dir,
+            intake_now,
             ask_claude
         ])
         .run(tauri::generate_context!())

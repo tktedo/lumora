@@ -28,6 +28,43 @@ export function fiscalRange(endMonth: number, today = new Date()) {
   };
 }
 
+/** 顧問先の「当期」。会計期間が設定されていればその期間、なければ今日が属する事業年度 */
+export function clientPeriod(c: Pick<Client, "fiscal_end_month" | "period_from" | "period_to">, today = new Date()) {
+  if (c.period_from && c.period_to) return { from: c.period_from, to: c.period_to };
+  return fiscalRange(c.fiscal_end_month, today);
+}
+
+/** 顧問先の当期の事業年度(消費税の設定の年度) */
+export function clientFiscalYear(c: Pick<Client, "fiscal_end_month" | "period_from" | "period_to">, today = new Date()): number {
+  return fiscalYearOf(clientPeriod(c, today).to, c.fiscal_end_month);
+}
+
+export type PeriodOption = { from: string; to: string; fy: number; current: boolean };
+
+/** 顧問先の会計期間の一覧(新しい順)。いまの会計期間から、仕訳のある最も古い事業年度まで。
+ *  年度繰越した顧問先では、締めた過去の期が並ぶ。開始残高の仕訳(期首の前日付け)は、期を増やさない */
+export function periodOptions(c: Client, entries: Entry[]): PeriodOption[] {
+  const cur = clientPeriod(c);
+  const em = c.fiscal_end_month;
+  const curFy = fiscalYearOf(cur.to, em);
+  const dates = entries.filter((e) => e.source !== "ics_opening").map((e) => e.date).filter((d) => d < cur.from);
+  const oldest = dates.length ? dates.reduce((a, b) => (a < b ? a : b)) : cur.from;
+  const out: PeriodOption[] = [{ ...cur, fy: curFy, current: true }];
+  for (let fy = curFy - 1; fy >= 1990; fy--) {
+    const b = fiscalYearBounds(fy, em);
+    if (b.to < oldest) break;
+    out.push({ ...b, fy, current: false });
+  }
+  return out;
+}
+
+/** 画面の「当月」。今日が会計期間の中なら今月、外なら会計期間の最終月 */
+export function clientMonth(c: Pick<Client, "fiscal_end_month" | "period_from" | "period_to">, today = new Date()) {
+  const p = clientPeriod(c, today);
+  const t = ymd(today);
+  return monthRange(t >= p.from && t <= p.to ? today : new Date(Number(p.to.slice(0, 4)), Number(p.to.slice(5, 7)) - 1, 1));
+}
+
 /** from〜to に含まれる月(YYYY-MM)の一覧 */
 export function monthsInRange(from: string, to: string): string[] {
   const out: string[] = [];
@@ -236,3 +273,17 @@ export const taxCodesForSide = (side: Side) => TAX_CODES.filter((t) => !t.taxabl
 /** 仕訳の借方・貸方の表示(複数行なら「、」区切り) */
 export const sideText = (e: Entry, side: Side) =>
   e.lines.filter((l) => l.side === side).map((l) => sideLabel(l.account, l.sub)).join("、");
+
+/** 日付(YYYY-MM-DD)の1年前(2/29は2/28に寄せる) */
+export function yearAgo(d: string): string {
+  const [y, m, day] = d.split("-").map(Number);
+  const last = new Date(y - 1, m, 0).getDate();
+  return `${y - 1}-${pad(m)}-${pad(Math.min(day, last))}`;
+}
+
+/** 期首日の前日(開始残高の仕訳の日付) */
+export function prevDay(date: string): string {
+  const [y, m, d] = date.split("-").map(Number);
+  const t = new Date(y, m - 1, d - 1);
+  return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`;
+}

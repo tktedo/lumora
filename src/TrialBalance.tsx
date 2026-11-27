@@ -29,6 +29,22 @@ export default function TrialBalance({ client, version }: { client: Client; vers
   // 月のチップ: 1回目のクリックで開始月、2回目で終了月
   const [anchor, setAnchor] = useState<string | null>(null);
   const [error, setError] = useState("");
+  // 前期比較(損益計算書のみ。前期の仕訳を取り込んであるとき)
+  const [compare, setCompare] = useState(false);
+  const [hasPrior, setHasPrior] = useState(false);
+  const [prior, setPrior] = useState<TrialBalanceData | null>(null);
+
+  useEffect(() => {
+    api.priorYearStatus(client.id).then((s) => setHasPrior(s.rows > 0)).catch(() => setHasPrior(false));
+  }, [client.id, version]);
+  const comparing = compare && hasPrior && report === "損益計算書";
+  useEffect(() => {
+    if (!comparing || !from || !to) {
+      setPrior(null);
+      return;
+    }
+    api.priorYearTrialBalance(client.id, from, to).then(setPrior).catch((e) => setError(String(e)));
+  }, [comparing, client.id, from, to, version]);
 
   useEffect(() => {
     if (!from || !to) return;
@@ -43,7 +59,7 @@ export default function TrialBalance({ client, version }: { client: Client; vers
       .catch((e) => setError(String(e)));
   }, [client.id, client.fiscal_end_month, from, to, version, taxView]);
 
-  const rows = useMemo(() => (data ? buildTrialBalance(report, data) : []), [data, report]);
+  const rows = useMemo(() => (data ? buildTrialBalance(report, data, comparing ? prior : null) : []), [data, report, prior, comparing]);
   const subParents = useMemo(
     () => rows.filter((r) => r.hasSubs && r.accountId !== undefined).map((r) => r.accountId as number),
     [rows],
@@ -86,11 +102,11 @@ export default function TrialBalance({ client, version }: { client: Client; vers
       filters: [{ name: "CSV", extensions: ["csv"] }],
     });
     if (!path) return;
-    const lines = [["科目", "前期残高", "借方金額", "貸方金額", "期間残高", "構成比"].join(",")];
+    const lines = [["科目", "前期残高", "借方金額", "貸方金額", "期間残高", "構成比", ...(comparing ? ["前年同期", "増減"] : [])].join(",")];
     for (const r of visible) {
       if (r.kind === "heading") continue;
       const label = r.kind === "sub" ? "　" + r.label : r.label;
-      lines.push([csvCell(label), r.pre, r.dr, r.cr, r.bal, r.ratio === null ? "" : `${r.ratio.toFixed(1)}%`].join(","));
+      lines.push([csvCell(label), r.pre, r.dr, r.cr, r.bal, r.ratio === null ? "" : `${r.ratio.toFixed(1)}%`, ...(comparing ? [r.prev ?? 0, r.bal - (r.prev ?? 0)] : [])].join(","));
     }
     try {
       await api.saveTextFile(path, lines.join("\r\n") + "\r\n");
@@ -138,6 +154,12 @@ export default function TrialBalance({ client, version }: { client: Client; vers
                 {l}
               </label>
             ))}
+            {report === "損益計算書" && (
+              <label className="mf-check" title={hasPrior ? "" : "ICSタブの「6-2」で、前期の仕訳を取り込むと使えます"}>
+                <input type="checkbox" checked={compare} disabled={!hasPrior} onChange={(e) => setCompare(e.target.checked)} />
+                前年同期と比較
+              </label>
+            )}
             <span style={{ flex: 1 }} />
             <button onClick={exportCsv}>CSV出力</button>
             <button onClick={() => window.print()}>印刷 / PDF保存</button>
@@ -171,6 +193,8 @@ export default function TrialBalance({ client, version }: { client: Client; vers
               <th className="num">貸方金額</th>
               <th className="num">期間残高</th>
               <th className="num">構成比</th>
+              {comparing && <th className="num">前年同期</th>}
+              {comparing && <th className="num">増減</th>}
             </tr>
           </thead>
           <tbody>
@@ -185,7 +209,7 @@ export default function TrialBalance({ client, version }: { client: Client; vers
                   {r.label}
                 </td>
                 {r.kind === "heading" ? (
-                  <td colSpan={5} />
+                  <td colSpan={comparing ? 7 : 5} />
                 ) : (
                   <>
                     <td className="num">{num(r.pre)}</td>
@@ -193,12 +217,14 @@ export default function TrialBalance({ client, version }: { client: Client; vers
                     <td className="num">{num(r.cr)}</td>
                     <td className="num">{num(r.bal)}</td>
                     <td className="num">{r.ratio === null ? "" : `${r.ratio.toFixed(1)}%`}</td>
+                    {comparing && <td className="num">{r.kind === "sub" ? "" : num(r.prev ?? 0)}</td>}
+                    {comparing && <td className="num">{r.kind === "sub" ? "" : num(r.bal - (r.prev ?? 0))}</td>}
                   </>
                 )}
               </tr>
             ))}
             {visible.length === 0 && (
-              <tr><td colSpan={6} className="empty">この期間の仕訳はありません</td></tr>
+              <tr><td colSpan={comparing ? 8 : 6} className="empty">この期間の仕訳はありません</td></tr>
             )}
           </tbody>
         </table>
@@ -207,6 +233,7 @@ export default function TrialBalance({ client, version }: { client: Client; vers
             ? "税抜表示: 課税取引の消費税を仮払消費税・仮受消費税に分けています(インボイス未登録の仕入れで控除できない分は、費用などに含めています)。"
             : "税込表示: 消費税を科目に含めた金額です。"}
           {" "}前期残高は、集計開始日より前の仕訳(開始仕訳を含む)から計算します。
+          {comparing && " 前年同期は、取り込んだ前期の仕訳(税込・月単位)の、1年前の同じ月の合計です。補助科目ごとの比較はしません。"}
         </p>
       </div>
     </div>
