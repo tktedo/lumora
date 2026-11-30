@@ -87,7 +87,7 @@ export default function TaxSettings({ client, settings, onChanged }: Props) {
     <div style={{ maxWidth: 760 }}>
       <p className="sub">
         消費税の取扱いは事業年度ごとに設定します。設定のない年度は、直前の年度の設定を引き継ぎます。
-        設定は仕訳入力の税区分欄の表示と、試算表の税込/税抜表示に反映されます(納付税額の試算は未対応です)。
+        設定は振替伝票の税区分欄の表示と、試算表の税込/税抜表示に反映されます(納付税額の試算は未対応です)。
       </p>
 
       <label>設定する年度</label>

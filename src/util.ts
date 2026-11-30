@@ -3,6 +3,10 @@ import type { Account, Client, Entry, Side, TaxCode, TaxSetting } from "./api";
 const pad = (n: number) => String(n).padStart(2, "0");
 
 export const yen = (n: number) => n.toLocaleString("ja-JP");
+/** 金額の表示。マイナスは ▲ を付ける(例: ▲1,234) */
+export const tri = (n: number) => (n < 0 ? `▲${(-n).toLocaleString("ja-JP")}` : n.toLocaleString("ja-JP"));
+/** 割合(%)の表示。マイナスは ▲ を付ける */
+export const triPct = (n: number) => (n < 0 ? `▲${(-n).toFixed(1)}%` : `${n.toFixed(1)}%`);
 
 /** ローカル日付をYYYY-MM-DDにする(toISOStringはUTCになり日本ではずれるため使わない) */
 export const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -191,6 +195,28 @@ export function fiscalYearBounds(fy: number, endMonth: number) {
 }
 
 /** 年度の表示名(個人=「2026年分」、法人=「2027年3月期」) */
+/** 西暦の年を和暦に(例: 2026 → 令和8、2019 → 令和元) */
+export function eraYear(y: number): string {
+  if (y >= 2019) return y === 2019 ? "令和元" : `令和${y - 2018}`;
+  if (y >= 1989) return y === 1989 ? "平成元" : `平成${y - 1988}`;
+  return `昭和${y - 1925}`;
+}
+/** 事業年度の和暦表示(例: 令和8年12月期 / 令和8年分) */
+export const fyLabelWareki = (fy: number, c: Client) =>
+  c.kind === "個人" && c.fiscal_end_month === 12 ? `${eraYear(fy)}年分` : `${eraYear(fy)}年${c.fiscal_end_month}月期`;
+
+/** 税率の表示。8%は、2019年10月以降は軽減税率なので「軽減8%」と明記する(それ以前の8%は、そのまま) */
+export const rateText = (rate: number, date?: string) => (rate === 8 && (!date || date >= "2019-10-01") ? "軽減8%" : `${rate}%`);
+
+/** 消費税の区分の表示(例: 原則課税・税抜経理 / 簡易課税(第5種)・税込経理 / 免税・税込経理) */
+export function taxStatusLabel(t: TaxSetting): string {
+  const method = t.method === "exclusive" ? "税抜経理" : "税込経理";
+  if (t.status === "exempt") return `免税・${method}`;
+  const calc =
+    t.calc === "simplified" ? `簡易課税(第${t.simplified_category}種)` : t.calc === "special20" ? "2割特例" : t.calc === "special30" ? "3割特例" : "原則課税";
+  return `${calc}・${method}`;
+}
+
 export const fyLabel = (fy: number, c: Client) =>
   c.kind === "個人" && c.fiscal_end_month === 12 ? `${fy}年分` : `${fy}年${c.fiscal_end_month}月期`;
 

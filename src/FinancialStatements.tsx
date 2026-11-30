@@ -7,8 +7,8 @@ type Doc = "bs" | "pl" | "sga";
 const DOC_LABEL: Record<Doc, string> = { bs: "貸借対照表", pl: "損益計算書", sga: "販売費及び一般管理費の内訳" };
 const SOLE_LABEL: Record<Doc, string> = { bs: "貸借対照表(青色申告決算書)", pl: "損益計算書(青色申告決算書)", sga: "経費の内訳" };
 
-/** マイナスは△で表す */
-const money = (n: number | null) => (n === null ? "" : n < 0 ? `△${(-n).toLocaleString("ja-JP")}` : n.toLocaleString("ja-JP"));
+/** マイナスは▲で表す */
+const money = (n: number | null) => (n === null ? "" : n < 0 ? `▲${(-n).toLocaleString("ja-JP")}` : n.toLocaleString("ja-JP"));
 
 const jpDate = (d: string) => {
   if (!d) return "";

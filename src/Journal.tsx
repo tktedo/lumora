@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { api, type Account, type Client, type Entry, type EntryLine, type Side, type TaxCode } from "./api";
-import { fiscalRange, isTaxable, prevDay, sideLabel, TAX_CODES, taxLabel, yen } from "./util";
+import BulkDelete from "./BulkDelete";
+import { fiscalRange, isTaxable, prevDay, rateText, sideLabel, TAX_CODES, taxLabel, yen } from "./util";
 
 type Props = {
   client: Client;
@@ -43,10 +44,13 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
   const [keyword, setKeyword] = useState("");
   const [status, setStatus] = useState<StatusFilter>("");
   const [pageSize, setPageSize] = useState(50);
+  // 並び順: 取引日順(古い順・新しい順)・入力順(仕訳Noの順)
+  const [sort, setSort] = useState<"date-asc" | "date-desc" | "no-asc" | "no-desc">("date-asc");
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [bulkOpen, setBulkOpen] = useState(false);
 
   const accById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
 
@@ -72,11 +76,22 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
         return text.includes(kw);
       })
       .filter((e) => (status === "draft" ? !e.confirmed : status === "done" ? e.confirmed : status === "review" ? e.needs_review : true))
-      .sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
-  }, [entries, from, to, accountId, debitId, creditId, taxCode, amountMin, amountMax, keyword, status]);
+      .sort((a, b) => {
+        switch (sort) {
+          case "date-desc":
+            return b.date.localeCompare(a.date) || b.id - a.id;
+          case "no-asc":
+            return a.id - b.id;
+          case "no-desc":
+            return b.id - a.id;
+          default:
+            return a.date.localeCompare(b.date) || a.id - b.id;
+        }
+      });
+  }, [entries, from, to, accountId, debitId, creditId, taxCode, amountMin, amountMax, keyword, status, sort]);
 
   // 条件を変えたら1ページ目に戻す
-  useEffect(() => setPage(1), [from, to, accountId, debitId, creditId, taxCode, amountMin, amountMax, keyword, status, pageSize]);
+  useEffect(() => setPage(1), [from, to, accountId, debitId, creditId, taxCode, amountMin, amountMax, keyword, status, pageSize, sort]);
   const pageCount = Math.max(1, Math.ceil(shown.length / pageSize));
   const cur = Math.min(page, pageCount);
   const pageRows = shown.slice((cur - 1) * pageSize, cur * pageSize);
@@ -166,12 +181,28 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
 
   return (
     <div>
+      {bulkOpen ? (
+        <BulkDelete client={client} onDone={onChanged} onClose={() => setBulkOpen(false)} />
+      ) : (
+        <div className="mf-links" style={{ textAlign: "right" }}>
+          <a onClick={() => setBulkOpen(true)}>この会計期間の仕訳を一括削除…</a>
+        </div>
+      )}
       <div className="jr-filters">
         <div>
           <label>期間</label>
           <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
           <span> 〜 </span>
           <input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+        </div>
+        <div>
+          <label>並び順</label>
+          <select value={sort} onChange={(e) => setSort(e.target.value as typeof sort)}>
+            <option value="date-asc">取引日(古い順)</option>
+            <option value="date-desc">取引日(新しい順)</option>
+            <option value="no-desc">入力順(新しい順)</option>
+            <option value="no-asc">入力順(古い順)</option>
+          </select>
         </div>
         <div>
           <label>借方勘定科目</label>
@@ -262,7 +293,8 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
                 onChange={(e) => toggleAll(e.target.checked)}
               />
             </th>
-            <th>取引日</th><th>摘要</th><th>借方勘定科目 / 補助科目</th><th>貸方勘定科目 / 補助科目</th><th className="num">金額</th><th>税区分 / インボイス</th><th>入力元・状態</th><th />
+            <th className="num sortable" onClick={() => setSort(sort === "no-desc" ? "no-asc" : "no-desc")} title="入力順に並べ替え(押すたびに、新しい順・古い順)">仕訳No{sort === "no-desc" ? " ▼" : sort === "no-asc" ? " ▲" : ""}</th>
+            <th className="sortable" onClick={() => setSort(sort === "date-asc" ? "date-desc" : "date-asc")} title="取引日で並べ替え">取引日{sort === "date-asc" ? " ▲" : sort === "date-desc" ? " ▼" : ""}</th><th>摘要</th><th>借方勘定科目 / 補助科目</th><th>貸方勘定科目 / 補助科目</th><th className="num">金額</th><th>税区分 / インボイス</th><th>入力元・状態</th><th />
           </tr>
         </thead>
         <tbody>
@@ -275,6 +307,7 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
               <td>
                 <input type="checkbox" checked={selected.has(e.id)} onChange={(ev) => toggle(e.id, ev.target.checked)} />
               </td>
+              <td className="num">{e.source === "ics_opening" ? "" : e.id}</td>
               <td>{e.date}</td>
               <td>{e.description}</td>
               {(["debit", "credit"] as Side[]).map((side) => (
@@ -294,7 +327,7 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
                   .filter((l) => l.tax_code !== "out_of_scope")
                   .map((l) => (
                     <div key={l.id}>
-                      {isTaxable(l.tax_code) ? `${taxLabel(l.tax_code)} ${l.tax_rate}%(税 ${yen(l.tax_amount)})` : taxLabel(l.tax_code)}
+                      {isTaxable(l.tax_code) ? `${taxLabel(l.tax_code)} ${rateText(l.tax_rate, e.date)}(税 ${yen(l.tax_amount)})` : taxLabel(l.tax_code)}
                       {l.invoice_status === "unregistered" && <span className="badge warn">インボイス未登録</span>}
                     </div>
                   ))}
@@ -319,7 +352,7 @@ export default function Journal({ client, accounts, entries, onChanged, onEdit }
               </td>
             </tr>
           ))}
-          {pageRows.length === 0 && <tr><td colSpan={9} className="empty">条件に合う仕訳がありません</td></tr>}
+          {pageRows.length === 0 && <tr><td colSpan={10} className="empty">条件に合う仕訳がありません</td></tr>}
         </tbody>
       </table>
       <div className="jr-sum">

@@ -601,10 +601,18 @@ fn apply_entry(
             0
         };
         let purchase = matches!(code, "taxable_purchase" | "purchase_return");
-        let invoice_status = match l.invoice_status.as_str() {
+        let mut invoice_status = match l.invoice_status.as_str() {
             v @ ("registered" | "unregistered") if purchase => Some(v.to_string()),
             _ => None,
         };
+        // 書類から判断できないときは、設定の既定値(補助科目=仕入先の設定が先、なければ科目の設定)で補う
+        if purchase && invoice_status.is_none() {
+            let sub_default = sub_id.and_then(|id| subs.iter().find(|s| s.id == id)).map(|s| s.default_invoice.as_str()).unwrap_or("");
+            let pick = if !sub_default.is_empty() { sub_default } else { acc.default_invoice.as_str() };
+            if matches!(pick, "registered" | "unregistered") {
+                invoice_status = Some(pick.to_string());
+            }
+        }
         if purchase && invoice_status.is_none() && setting.status == "taxable" && setting.calc == "standard" {
             needs_review = true;
             notes.push(format!("※{}の仕入先のインボイス登録の有無を読み取れませんでした(要確認)", acc.name));
@@ -865,6 +873,37 @@ mod tests {
         let a = apply_proposal(&db, 1, p, &c).unwrap();
         let e = db.entries().unwrap().into_iter().find(|e| e.id == a.entry_ids[0]).unwrap();
         assert!(e.taxed().is_none());
+    }
+
+    #[test]
+    fn default_invoice_fills_unknown_invoice_status() {
+        let db = temp_db("inv_default");
+        let c = client();
+        db.save_tax_setting(crate::db::TaxSetting {
+            fiscal_year: 2026,
+            status: "taxable".into(),
+            method: "exclusive".into(),
+            calc: "standard".into(),
+            simplified_category: 0,
+            invoice_registered: true,
+            registration_number: String::new(),
+            small_amount_rule: false,
+        })
+        .unwrap();
+        let acc = db.account_by_name("通信費").unwrap().unwrap();
+        db.update_account(acc.id, &acc.name, &acc.tax_class, &acc.search_key, true, "unregistered").unwrap();
+        // 書類から判断できなくても、科目の既定値(免税事業者からの仕入れ)で補い、要確認にしない
+        let a = apply_proposal(&db, 1, simple("通信費", "現金", "", 0.95), &c).unwrap();
+        let e = db.entries().unwrap().into_iter().find(|e| e.id == a.entry_ids[0]).unwrap();
+        assert_eq!(e.taxed().unwrap().invoice_status.as_deref(), Some("unregistered"));
+        assert!(!e.note.clone().unwrap_or_default().contains("インボイス"));
+        // 書類から「登録済み」と読み取れたときは、書類を優先する
+        let mut p = simple("通信費", "現金", "", 0.95);
+        p.entries[0].date = "2026-11-07".into();
+        p.entries[0].lines[0].invoice_status = "registered".into();
+        let a = apply_proposal(&db, 1, p, &c).unwrap();
+        let e = db.entries().unwrap().into_iter().find(|e| e.id == a.entry_ids[0]).unwrap();
+        assert_eq!(e.taxed().unwrap().invoice_status.as_deref(), Some("registered"));
     }
 
     #[test]

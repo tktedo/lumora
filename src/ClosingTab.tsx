@@ -24,7 +24,8 @@ export default function ClosingTab({ client, accounts, entries, taxSettings, onS
   const [error, setError] = useState("");
 
   const id = (name: string) => accounts.find((a) => a.name === name)?.id ?? null;
-  const closing = entries.filter((e) => e.closing);
+  // 表示している期の決算整理仕訳だけ(前期など、ほかの期のものは出さない)
+  const closing = entries.filter((e) => e.closing && e.date >= from && e.date <= to);
 
   // 消費税の精算・棚卸の振替で、いまの残高を初期値に入れる
   useEffect(() => {

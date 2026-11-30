@@ -1,3 +1,5 @@
+mod account_admin;
+mod backup;
 mod carry;
 mod db;
 mod engine;
@@ -79,6 +81,25 @@ impl AppState {
         Ok(self.registry.lock().unwrap().get(id)?.fiscal_end_month)
     }
 
+    /// 自動処理(巡回して証憑を仕訳にする)をするか。設定で止められる。未設定なら、する
+    pub fn auto_process(&self) -> bool {
+        self.registry.lock().unwrap().get_setting("auto_process").as_deref() != Some("off")
+    }
+
+    /// 仕訳を消す・置き換える操作の前に、顧問先のデータのコピーを残す。失敗したら、操作を止める
+    pub fn backup_db(&self, id: i64, reason: &str) -> Result<(), String> {
+        let path = self.client_db_path(id);
+        if !path.exists() {
+            return Ok(());
+        }
+        let dir = backup::dir_of(&path);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("バックアップのフォルダを作れません: {e}"))?;
+        let to = backup::new_path(&dir, reason);
+        self.open_db(id)?.backup_to(&to).map_err(|e| format!("バックアップに失敗したため、操作を中止しました: {e}"))?;
+        backup::prune(&dir);
+        Ok(())
+    }
+
     fn open_db(&self, id: i64) -> Result<Db, String> {
         self.registry.lock().unwrap().get(id)?; // 存在しない顧問先IDを弾く
         let path = self.client_db_path(id);
@@ -125,6 +146,57 @@ async fn list_accounts(state: State<'_, AppState>, client_id: i64) -> Result<Vec
     state.open_db(client_id)?.accounts().map_err(|e| e.to_string())
 }
 
+/// 勘定科目を追加する
+#[tauri::command]
+async fn add_account(
+    state: State<'_, AppState>,
+    client_id: i64,
+    report: String,
+    category: String,
+    statement_item: String,
+    name: String,
+    tax_class: String,
+) -> Result<i64, String> {
+    state.open_db(client_id)?.add_account(&report, &category, &statement_item, &name, &tax_class)
+}
+
+/// 勘定科目の名前・税区分・検索キー・使用の有無を更新する
+#[tauri::command]
+async fn update_account(
+    state: State<'_, AppState>,
+    client_id: i64,
+    id: i64,
+    name: String,
+    tax_class: String,
+    search_key: String,
+    enabled: bool,
+    default_invoice: String,
+) -> Result<(), String> {
+    state.open_db(client_id)?.update_account(id, &name, &tax_class, &search_key, enabled, &default_invoice)
+}
+
+#[tauri::command]
+async fn delete_account(state: State<'_, AppState>, client_id: i64, id: i64) -> Result<(), String> {
+    state.open_db(client_id)?.delete_account(id)
+}
+
+#[tauri::command]
+async fn update_sub_account(
+    state: State<'_, AppState>,
+    client_id: i64,
+    id: i64,
+    name: String,
+    search_key: String,
+    default_invoice: String,
+) -> Result<(), String> {
+    state.open_db(client_id)?.update_sub_account(id, &name, &search_key, &default_invoice)
+}
+
+#[tauri::command]
+async fn delete_sub_account(state: State<'_, AppState>, client_id: i64, id: i64) -> Result<(), String> {
+    state.open_db(client_id)?.delete_sub_account(id)
+}
+
 #[tauri::command]
 async fn list_entries(state: State<'_, AppState>, client_id: i64) -> Result<Vec<Entry>, String> {
     state.open_db(client_id)?.entries().map_err(|e| e.to_string())
@@ -136,7 +208,7 @@ async fn add_entry(
     client_id: i64,
     entry: NewEntry,
     closing: Option<bool>,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     if entry.date.trim().is_empty() {
         return Err("日付を入力してください".into());
     }
@@ -147,7 +219,7 @@ async fn add_entry(
     if closing.unwrap_or(false) {
         db.set_closing(id, true).map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(id)
 }
 
 /// 仕訳の修正(複合仕訳への変更も含む)。修正した仕訳は「要確認」が外れる
@@ -194,6 +266,26 @@ async fn delete_entry(state: State<'_, AppState>, client_id: i64, id: i64) -> Re
     db.delete_entry(id).map_err(|e| e.to_string())
 }
 
+/// 期間内の仕訳の件数(取込元ごと)。一括削除の確認用
+#[tauri::command]
+async fn count_period_entries(state: State<'_, AppState>, client_id: i64, from: String, to: String) -> Result<Vec<(String, i64, i64)>, String> {
+    state.open_db(client_id)?.count_period_entries(&from, &to).map_err(|e| e.to_string())
+}
+
+/// 期間内の仕訳を一括削除する(開始残高は消さない。締めた期が含まれるときは何も消さない)
+#[tauri::command]
+async fn delete_period_entries(
+    state: State<'_, AppState>,
+    client_id: i64,
+    from: String,
+    to: String,
+    sources: Vec<String>,
+    include_confirmed: bool,
+) -> Result<usize, String> {
+    state.backup_db(client_id, "bulk-delete")?;
+    state.open_db(client_id)?.delete_period_entries(&from, &to, &sources, include_confirmed)
+}
+
 /// 仕訳を確定する(確定済みはICSへの出力対象になり、修正・削除できなくなる)
 #[tauri::command]
 async fn confirm_entries(state: State<'_, AppState>, client_id: i64, ids: Vec<i64>) -> Result<usize, String> {
@@ -225,6 +317,41 @@ async fn trial_balance(
     state
         .open_db(client_id)?
         .trial_balance(&fy_start, &from, &to, fem, TaxView::parse(&tax_view))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn general_ledger(
+    state: State<'_, AppState>,
+    client_id: i64,
+    account_id: i64,
+    sub_id: Option<i64>,
+    fy_start: String,
+    from: String,
+    to: String,
+    tax_view: String,
+) -> Result<db::Ledger, String> {
+    let fem = state.fiscal_end_month(client_id)?;
+    state
+        .open_db(client_id)?
+        .ledger(account_id, sub_id, &fy_start, &from, &to, fem, TaxView::parse(&tax_view))
+        .map_err(|e| e.to_string())
+}
+
+/// すべての科目の元帳(動きのある科目だけ)
+#[tauri::command]
+async fn general_ledger_all(
+    state: State<'_, AppState>,
+    client_id: i64,
+    fy_start: String,
+    from: String,
+    to: String,
+    tax_view: String,
+) -> Result<Vec<db::Ledger>, String> {
+    let fem = state.fiscal_end_month(client_id)?;
+    state
+        .open_db(client_id)?
+        .ledgers_all(&fy_start, &from, &to, fem, TaxView::parse(&tax_view))
         .map_err(|e| e.to_string())
 }
 
@@ -451,6 +578,9 @@ async fn import_ics_journal(
 ) -> Result<ics::journal::JournalImportResult, String> {
     let client = state.registry.lock().unwrap().get(client_id)?;
     let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
+    if replace {
+        state.backup_db(client_id, "ics-journal")?;
+    }
     ics::journal::import_journal(&state.open_db(client_id)?, &client, &text, replace, until.as_deref())
 }
 
@@ -480,10 +610,22 @@ async fn clear_prior_year(state: State<'_, AppState>, client_id: i64) -> Result<
 async fn prior_year_trial_balance(
     state: State<'_, AppState>,
     client_id: i64,
+    fy_start: String,
     from: String,
     to: String,
+    tax_view: String,
 ) -> Result<TrialBalance, String> {
-    state.open_db(client_id)?.prior_trial_balance(&from, &to).map_err(|e| e.to_string())
+    use ics::journal::year_ago;
+    let fem = state.fiscal_end_month(client_id)?;
+    let db = state.open_db(client_id)?;
+    let (pfy, pf, pt) = (year_ago(&fy_start), year_ago(&from), year_ago(&to));
+    // 前期の仕訳が入っていれば、それで集計する(今期と同じ税の表示・補助科目つき)。なければ、前期比較用に取り込んだ月別の集計を使う
+    // どちらも、事業年度の初めから期間の末日までの累計(今期の「期間残高」と同じ範囲)
+    if db.has_entries_between(&pf, &pt).map_err(|e| e.to_string())? {
+        db.trial_balance(&pfy, &pf, &pt, fem, TaxView::parse(&tax_view)).map_err(|e| e.to_string())
+    } else {
+        db.prior_trial_balance(&fy_start, &to).map_err(|e| e.to_string())
+    }
 }
 
 /// 前期の月別の収益・費用(月は今期の年に直して返す)
@@ -494,7 +636,15 @@ async fn prior_year_monthly(
     from: String,
     to: String,
 ) -> Result<Vec<MonthRow>, String> {
-    state.open_db(client_id)?.prior_monthly(&from, &to).map_err(|e| e.to_string())
+    use ics::journal::{shift_month, year_ago};
+    let fem = state.fiscal_end_month(client_id)?;
+    let db = state.open_db(client_id)?;
+    let (pf, pt) = (year_ago(&from), year_ago(&to));
+    if db.has_entries_between(&pf, &pt).map_err(|e| e.to_string())? {
+        let rows = db.monthly(&pf, &pt, fem).map_err(|e| e.to_string())?;
+        return Ok(rows.into_iter().map(|m| MonthRow { month: shift_month(&m.month, 1), ..m }).collect());
+    }
+    db.prior_monthly(&from, &to).map_err(|e| e.to_string())
 }
 
 /// 開始残高(ICSの試算表の貸借対照表)の内容確認
@@ -530,6 +680,7 @@ async fn import_mf_journal(
     path: String,
     until: Option<String>,
 ) -> Result<mf_journal::ImportResult, String> {
+    state.backup_db(client_id, "mf-journal")?;
     mf_journal::import_file(&state.open_db(client_id)?, &path, until.as_deref())
 }
 
@@ -575,6 +726,7 @@ async fn import_mf_opening(
     path: String,
 ) -> Result<ics::opening::OpeningImportResult, String> {
     let client = state.registry.lock().unwrap().get(client_id)?;
+    state.backup_db(client_id, "opening")?;
     mf_opening::import_file(&state.open_db(client_id)?, &client, &path)
 }
 
@@ -586,6 +738,7 @@ async fn save_opening(
     lines: Vec<ics::opening::OpeningInput>,
 ) -> Result<ics::opening::OpeningImportResult, String> {
     let client = state.registry.lock().unwrap().get(client_id)?;
+    state.backup_db(client_id, "opening")?;
     ics::opening::save(&state.open_db(client_id)?, &client, &lines)
 }
 
@@ -599,6 +752,9 @@ async fn import_ics_opening(
 ) -> Result<ics::opening::OpeningImportResult, String> {
     let client = state.registry.lock().unwrap().get(client_id)?;
     let text = std::fs::read(&path).map(|b| ics::decode_text(&b)).map_err(|e| format!("ファイルを読み込めません: {e}"))?;
+    if replace {
+        state.backup_db(client_id, "opening")?;
+    }
     ics::opening::import(&state.open_db(client_id)?, &client, &text, use_previous, replace)
 }
 
@@ -707,6 +863,7 @@ async fn carry_preview(state: State<'_, AppState>, client_id: i64) -> Result<car
 #[tauri::command]
 async fn carry_forward(state: State<'_, AppState>, client_id: i64) -> Result<carry::CarryPreview, String> {
     let client = state.registry.lock().unwrap().get(client_id)?;
+    state.backup_db(client_id, "carry")?;
     let p = carry::run(&state.open_db(client_id)?, &client)?;
     state.registry.lock().unwrap().update(
         client_id,
@@ -728,6 +885,7 @@ async fn carry_forward(state: State<'_, AppState>, client_id: i64) -> Result<car
 #[tauri::command]
 async fn undo_carry(state: State<'_, AppState>, client_id: i64) -> Result<(String, String), String> {
     let client = state.registry.lock().unwrap().get(client_id)?;
+    state.backup_db(client_id, "undo-carry")?;
     let (from, to) = carry::undo(&state.open_db(client_id)?)?;
     state.registry.lock().unwrap().update(
         client_id,
@@ -772,7 +930,7 @@ async fn delete_client(state: State<'_, AppState>, id: i64) -> Result<String, St
 /// 次の巡回を待たずに今すぐフォルダを確認して処理する
 #[tauri::command]
 async fn scan_now(app: AppHandle) -> Result<(), String> {
-    processor::run_cycle(&app).await
+    processor::run_cycle(&app, true).await
 }
 
 // ---------- ダッシュボード ----------
@@ -831,6 +989,8 @@ struct ProcessorStatus {
     provider: String,
     local_model: String,
     last_error: Option<String>,
+    /// 自動処理(巡回して証憑を仕訳にする)をするか
+    auto_process: bool,
 }
 
 #[tauri::command]
@@ -841,6 +1001,7 @@ async fn processor_status(state: State<'_, AppState>) -> Result<ProcessorStatus,
         provider: state.provider(),
         local_model: state.local_model(),
         last_error: state.last_error.lock().unwrap().clone(),
+        auto_process: state.auto_process(),
     })
 }
 
@@ -871,6 +1032,47 @@ async fn save_provider(state: State<'_, AppState>, provider: String, local_model
     }
     // 切り替えたら、前のAIでの停止理由は消す(次の巡回で改めて判定する)
     *state.last_error.lock().unwrap() = None;
+    Ok(())
+}
+
+/// 自動処理(10秒ごとに証憑を仕訳にする)の入り・切り。切っても、証憑の登録と振り分けは続く(AIの処理だけ止まる)
+#[tauri::command]
+async fn set_auto_process(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state.registry.lock().unwrap().set_setting("auto_process", if enabled { "on" } else { "off" })
+}
+
+// ---------- バックアップ ----------
+
+#[tauri::command]
+async fn list_backups(state: State<'_, AppState>, client_id: i64) -> Result<Vec<backup::BackupInfo>, String> {
+    Ok(backup::list(&backup::dir_of(&state.client_db_path(client_id))))
+}
+
+#[tauri::command]
+async fn backup_now(state: State<'_, AppState>, client_id: i64) -> Result<(), String> {
+    state.backup_db(client_id, "manual")
+}
+
+/// バックアップから戻す。戻す前の状態も、バックアップとして残す
+#[tauri::command]
+async fn restore_backup(state: State<'_, AppState>, client_id: i64, file: String) -> Result<(), String> {
+    if !backup::valid_name(&file) {
+        return Err("バックアップのファイル名が正しくありません".into());
+    }
+    let db_path = state.client_db_path(client_id);
+    let src = backup::dir_of(&db_path).join(&file);
+    if !src.is_file() {
+        return Err("バックアップが見つかりません".into());
+    }
+    // 自動処理と重ならないようにする
+    let _guard = state.cycle_lock.lock().await;
+    state.backup_db(client_id, "restore")?;
+    for ext in ["-wal", "-shm"] {
+        let mut side = db_path.clone().into_os_string();
+        side.push(ext);
+        let _ = std::fs::remove_file(PathBuf::from(side));
+    }
+    std::fs::copy(&src, &db_path).map_err(|e| format!("復元に失敗しました: {e}"))?;
     Ok(())
 }
 
@@ -983,7 +1185,7 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    if let Err(e) = processor::run_cycle(&handle).await {
+                    if let Err(e) = processor::run_cycle(&handle, false).await {
                         eprintln!("証憑処理エラー: {e}");
                     }
                     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -998,10 +1200,17 @@ pub fn run() {
             list_accounts,
             list_sub_accounts,
             add_sub_account,
+            add_account,
+            update_account,
+            delete_account,
+            update_sub_account,
+            delete_sub_account,
             list_entries,
             add_entry,
             update_entry,
             delete_entry,
+            count_period_entries,
+            delete_period_entries,
             mark_reviewed,
             confirm_entries,
             unconfirm_entry,
@@ -1036,6 +1245,8 @@ pub fn run() {
             mf_opening_preview,
             import_mf_opening,
             trial_balance,
+            general_ledger,
+            general_ledger_all,
             get_tax_settings,
             save_tax_setting,
             delete_tax_setting,
@@ -1048,6 +1259,10 @@ pub fn run() {
             dashboard_overview,
             processor_status,
             save_api_key,
+            set_auto_process,
+            list_backups,
+            backup_now,
+            restore_backup,
             save_model,
             save_provider,
             delete_client,

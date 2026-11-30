@@ -187,6 +187,16 @@ export default function Review({ client, accounts, subs, entries, onReload }: Pr
       taxCode: code,
       taxRate: isTaxable(code) ? acc?.default_tax_rate || 10 : 0,
       taxAmount: "",
+      // 課税仕入れは、科目に設定した仕入先のインボイスの既定値(免税事業者からの仕入れなど)を入れる
+      invoice: isPurchaseKind(code) ? ((acc?.default_invoice ?? "") as "" | InvoiceStatus) : "",
+    });
+  };
+  // 補助科目(仕入先など)を選んだとき、その補助科目にインボイスの既定値があれば入れる
+  const changeSub = (line: LineDraft, subId: string) => {
+    const s = subs.find((x) => String(x.id) === subId);
+    update(line.key, {
+      sub: subId,
+      ...(s?.default_invoice && isPurchaseKind(line.taxCode) ? { invoice: s.default_invoice as InvoiceStatus } : {}),
     });
   };
   const changeAmount = (line: LineDraft, value: string) => {
@@ -399,7 +409,7 @@ export default function Review({ client, accounts, subs, entries, onReload }: Pr
             ))}
           </select>
           <div className="rv-subcell">
-            <select value={l.sub} disabled={!l.account} onChange={(e) => update(l.key, { sub: e.target.value })} title="補助科目">
+            <select value={l.sub} disabled={!l.account} onChange={(e) => changeSub(l, e.target.value)} title="補助科目">
               <option value="">補助なし</option>
               {accountSubs.map((s) => (
                 <option key={s.id} value={s.id}>{s.name}</option>

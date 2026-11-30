@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Client, type Entry, type Evidence, type MonthRow, type PeriodTotals } from "./api";
-import { clientMonth, clientPeriod, monthsInRange, sideText, yen } from "./util";
+import { clientMonth, clientPeriod, monthsInRange, sideText, tri, yen } from "./util";
 
 type Props = {
   client: Client;
@@ -56,7 +56,7 @@ export default function Overview({ client, entries, evidences, version, onReload
       <div className="triple">
         <div><span className="sub">収益</span><div className="card-value sm">{yen(t.revenue)}</div></div>
         <div><span className="sub">費用</span><div className="card-value sm">{yen(t.expense)}</div></div>
-        <div><span className="sub">利益</span><div className="card-value sm">{yen(t.revenue - t.expense)}</div></div>
+        <div><span className="sub">利益</span><div className="card-value sm">{tri(t.revenue - t.expense)}</div></div>
       </div>
     </div>
   );
@@ -110,8 +110,8 @@ export default function Overview({ client, entries, evidences, version, onReload
               return (
                 <tr key={m}>
                   <td>{Number(m.slice(5))}月</td>
-                  <td className="num">{yen(rv)}</td><td className="num">{yen(pv)}</td><td className="num">{yen(rv - pv)}</td>
-                  <td className="num">{yen(ex)}</td><td className="num">{yen(pe)}</td><td className="num">{yen(ex - pe)}</td>
+                  <td className="num">{yen(rv)}</td><td className="num">{yen(pv)}</td><td className="num">{tri(rv - pv)}</td>
+                  <td className="num">{yen(ex)}</td><td className="num">{yen(pe)}</td><td className="num">{tri(ex - pe)}</td>
                 </tr>
               );
             })}

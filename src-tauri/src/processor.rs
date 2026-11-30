@@ -86,7 +86,8 @@ pub enum AnalyzeError {
 pub fn account_catalog(accounts: &[Account], subs: &[SubAccount]) -> String {
     let mut out = String::new();
     let mut current = ("", "");
-    for a in accounts {
+    // 設定で「使用しない」にした科目は、AIの候補に出さない
+    for a in accounts.iter().filter(|a| a.enabled) {
         if (a.report.as_str(), a.category.as_str()) != current {
             current = (a.report.as_str(), a.category.as_str());
             out.push_str(&format!("\n◆{}/{}: ", a.report, a.category));
@@ -109,7 +110,8 @@ pub fn account_catalog(accounts: &[Account], subs: &[SubAccount]) -> String {
 
 // ---------- 1サイクル: 新規ファイルの登録 → 未処理の証憑を順に仕訳化 ----------
 
-pub async fn run_cycle(app: &AppHandle) -> Result<(), String> {
+/// force=true は、画面の「今すぐスキャン」(自動処理を止めていても、AIの処理まで行う)
+pub async fn run_cycle(app: &AppHandle, force: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
     // バックグラウンド処理と「今すぐスキャン」が重ならないようにする
     let _guard = state.cycle_lock.lock().await;
@@ -131,6 +133,7 @@ pub async fn run_cycle(app: &AppHandle) -> Result<(), String> {
             *state.last_intake.lock().unwrap() = Some(sum);
         }
     }
+    let auto = state.auto_process();
     let api_key = get_api_key();
     let model = state.model();
     // 使用するAI(設定で切り替え): Claude API か、このPCのOllama
@@ -164,7 +167,10 @@ pub async fn run_cycle(app: &AppHandle) -> Result<(), String> {
             }
         }
 
-        // 2) 未処理の証憑を仕訳化(Claudeを使う設定で、APIキー未設定なら登録のみ)
+        // 2) 未処理の証憑を仕訳化(Claudeを使う設定で、APIキー未設定なら登録のみ。自動処理を止めているときも、登録のみ)
+        if !auto && !force {
+            continue;
+        }
         if !use_local && api_key.is_none() {
             continue;
         }

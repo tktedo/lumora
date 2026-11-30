@@ -176,7 +176,9 @@ pub fn import(db: &Db, client: &Client, text: &str) -> Result<OpeningImportResul
                 params![r.account, r.category, if r.statement_item.is_empty() { &r.category } else { &r.statement_item }],
             )
             .map_err(s)?;
-        accounts.insert(r.account.clone(), db.conn.last_insert_rowid());
+        let new_id = db.conn.last_insert_rowid();
+        db.ensure_account_codes().map_err(s)?;
+        accounts.insert(r.account.clone(), new_id);
     }
 
     // Lumoraにない補助科目を作る

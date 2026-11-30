@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// 勘定科目マスタ(freee法人用の科目一覧をもとにした初期データ)
-const MASTER_ACCOUNTS: &str = include_str!("master_accounts.tsv");
+pub(crate) const MASTER_ACCOUNTS: &str = include_str!("master_accounts.tsv");
 /// どの顧問先でも共通に使える補助科目(顧問先固有の取引先名などは含めない)
 const MASTER_SUB_ACCOUNTS: &str = include_str!("master_sub_accounts.tsv");
 
@@ -191,6 +191,12 @@ pub struct Account {
     pub category: String,
     pub statement_item: String,
     pub tax_class: String,
+    /// 検索キー(入力のときの呼び出しコード)
+    pub search_key: String,
+    /// 使用する(オフにすると、入力の選択肢とAIの候補から外れる。過去の仕訳はそのまま)
+    pub enabled: bool,
+    /// 課税仕入れのときの、仕入先のインボイスの既定値: ""(指定なし) / "registered"(登録済み) / "unregistered"(未登録=免税事業者など)
+    pub default_invoice: String,
     /// 税区分の既定値(freeeの税区分から換算)
     pub default_tax_code: String,
     pub default_tax_rate: i64,
@@ -201,6 +207,9 @@ pub struct SubAccount {
     pub id: i64,
     pub account_id: i64,
     pub name: String,
+    pub search_key: String,
+    /// この補助科目(仕入先など)の、インボイスの既定値(科目の既定値より優先)
+    pub default_invoice: String,
     /// ICSの枝番(ICSへ出力するときに使う)
     pub ics_branch: Option<i64>,
 }
@@ -371,6 +380,45 @@ pub struct TbRow {
     pub cr: i64,
 }
 
+type Cp = (String, Option<String>, String, i64);
+
+/// 元帳の下準備(開始残高の日付と、仕訳ごとの相手科目)
+struct LedgerPrep {
+    open_date: String,
+    counters: std::collections::HashMap<(i64, bool), Vec<Cp>>,
+}
+
+/// 総勘定元帳の1行
+#[derive(Serialize)]
+pub struct LedgerRow {
+    pub entry_id: i64,
+    pub date: String,
+    pub description: String,
+    /// 相手科目(複数なら「諸口」)
+    pub counter: String,
+    pub counter_sub: Option<String>,
+    pub tax_code: String,
+    pub tax_rate: i64,
+    pub counter_tax_code: String,
+    pub counter_tax_rate: i64,
+    pub sub_id: Option<i64>,
+    pub sub_name: Option<String>,
+    pub dr: i64,
+    pub cr: i64,
+}
+
+/// 総勘定元帳。前期残高は借方・貸方の合計で持つ(貸借どちらを正とするかは画面側で決める)
+#[derive(Serialize)]
+pub struct Ledger {
+    pub account_id: i64,
+    pub name: String,
+    pub report: String,
+    pub category: String,
+    pub pre_dr: i64,
+    pub pre_cr: i64,
+    pub rows: Vec<LedgerRow>,
+}
+
 #[derive(Serialize)]
 pub struct TrialBalance {
     pub rows: Vec<TbRow>,
@@ -403,6 +451,11 @@ pub struct Db {
 }
 
 /// 集計用の仕訳明細。build_lines() が作る一時テーブルを参照する
+/// 前期残高に入れる明細の条件(試算表と元帳で共通。?1=期首 ?2=集計開始日 ?4=開始残高の日付)
+const LEDGER_PRE: &str = "((a.report = '貸借対照表' AND l.date < ?2
+                      AND (?4 = '' OR (l.op = 1 AND l.date = ?4) OR (l.op = 0 AND l.date > ?4)))
+                    OR (a.report = '損益計算書' AND l.date >= ?1 AND l.date < ?2))";
+
 const LINES_CTE: &str = "WITH lines AS (SELECT aid, sid, date, dr, cr, op FROM temp.lines)";
 
 fn revenue_list() -> String {
@@ -610,11 +663,25 @@ impl Db {
             }
         }
 
+        if !has_column(&conn, "accounts", "enabled")? {
+            conn.execute_batch("ALTER TABLE accounts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")?;
+        }
+        if !has_column(&conn, "accounts", "default_invoice")? {
+            conn.execute_batch("ALTER TABLE accounts ADD COLUMN default_invoice TEXT NOT NULL DEFAULT ''")?;
+        }
+        if !has_column(&conn, "sub_accounts", "default_invoice")? {
+            conn.execute_batch("ALTER TABLE sub_accounts ADD COLUMN default_invoice TEXT NOT NULL DEFAULT ''")?;
+        }
+        if !has_column(&conn, "sub_accounts", "search_key")? {
+            conn.execute_batch("ALTER TABLE sub_accounts ADD COLUMN search_key TEXT")?;
+        }
         if !has_column(&conn, "sub_accounts", "ics_branch")? {
             conn.execute_batch("ALTER TABLE sub_accounts ADD COLUMN ics_branch INTEGER")?;
         }
         let mut db = Self { conn };
         db.seed_master()?;
+        db.apply_standard_codes()?;
+        db.ensure_account_codes()?;
         if legacy {
             db.migrate_legacy_entries()?;
         }
@@ -655,17 +722,23 @@ impl Db {
     }
 
     fn seed_master(&self) -> rusqlite::Result<()> {
+        // 勘定科目の設定画面で、科目を削除したり名前を変えたりできる。そのあとにマスタを入れ直さないよう、入れるのは1回だけ
+        if self.get_meta("master_seeded")?.is_some() {
+            return Ok(());
+        }
+        let done = |db: &Self| db.set_meta("master_seeded", "1");
         // 毎回の接続で138件のINSERTを流さない(マスタが揃っていれば何もしない)
         let have: i64 = self.conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
         let want = MASTER_ACCOUNTS.lines().skip(1).filter(|l| l.split('\t').count() >= 6).count() as i64;
         let subs: i64 = self.conn.query_row("SELECT COUNT(*) FROM sub_accounts", [], |r| r.get(0))?;
         if have >= want && subs > 0 {
-            return Ok(());
+            return done(self);
         }
         self.conn.execute_batch("BEGIN")?;
         let r = self.seed_master_inner();
         self.conn.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
-        r
+        r?;
+        done(self)
     }
 
     fn seed_master_inner(&self) -> rusqlite::Result<()> {
@@ -764,7 +837,7 @@ impl Db {
 
     pub fn accounts(&self) -> rusqlite::Result<Vec<Account>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, report, category, statement_item, tax_class
+            "SELECT id, name, report, category, statement_item, tax_class, COALESCE(search_key, ''), enabled, default_invoice
              FROM accounts ORDER BY sort_order, id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -775,6 +848,9 @@ impl Db {
                 category: r.get(3)?,
                 statement_item: r.get(4)?,
                 tax_class: r.get(5)?,
+                search_key: r.get(6)?,
+                enabled: r.get::<_, i64>(7)? != 0,
+                default_invoice: r.get(8)?,
                 default_tax_code: String::new(),
                 default_tax_rate: 0,
             })
@@ -796,9 +872,9 @@ impl Db {
     pub fn sub_accounts(&self) -> rusqlite::Result<Vec<SubAccount>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, account_id, name, ics_branch FROM sub_accounts ORDER BY account_id, id")?;
+            .prepare("SELECT id, account_id, name, ics_branch, COALESCE(search_key, ''), default_invoice FROM sub_accounts ORDER BY account_id, id")?;
         let rows = stmt.query_map([], |r| {
-            Ok(SubAccount { id: r.get(0)?, account_id: r.get(1)?, name: r.get(2)?, ics_branch: r.get(3)? })
+            Ok(SubAccount { id: r.get(0)?, account_id: r.get(1)?, name: r.get(2)?, search_key: r.get(4)?, default_invoice: r.get(5)?, ics_branch: r.get(3)? })
         })?;
         rows.collect()
     }
@@ -1059,12 +1135,17 @@ impl Db {
 
     /// 取込元(ics / mf)の仕訳を丸ごと置き換える前に、締めた期の仕訳が含まれないか確認する
     pub fn check_source_unlocked(&self, source: &str) -> Result<(), String> {
+        self.check_source_unlocked_in(source, "0000-01-01", "9999-12-31")
+    }
+
+    /// 同じ確認を、日付の範囲(from〜to)の仕訳だけに限る
+    pub fn check_source_unlocked_in(&self, source: &str, from: &str, to: &str) -> Result<(), String> {
         let Some(lock) = self.locked_through().map_err(|e| e.to_string())? else { return Ok(()) };
         let n: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM entries WHERE source = ?1 AND date <= ?2",
-                params![source, lock],
+                "SELECT COUNT(*) FROM entries WHERE source = ?1 AND date <= ?2 AND date >= ?3 AND date <= ?4",
+                params![source, lock, from, to],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
@@ -1157,6 +1238,62 @@ impl Db {
         self.conn.execute("DELETE FROM entry_lines WHERE entry_id = ?1", params![id])?;
         self.conn.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// データベースの一貫したコピーを作る(使用中でも安全。コピー先のファイルがあれば失敗する)
+    pub fn backup_to(&self, path: &std::path::Path) -> Result<(), String> {
+        self.conn.execute("VACUUM INTO ?1", params![path.to_string_lossy()]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 期間内の仕訳を取込元ごとに数える(一括削除の確認用)。開始残高(ics_opening)は数えない。
+    /// 戻り値: (取込元, 件数, うち確定済み)
+    pub fn count_period_entries(&self, from: &str, to: &str) -> rusqlite::Result<Vec<(String, i64, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source, COUNT(*), COALESCE(SUM(confirmed), 0) FROM entries
+             WHERE date >= ?1 AND date <= ?2 AND source <> 'ics_opening' GROUP BY source ORDER BY source",
+        )?;
+        let rows = stmt.query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect()
+    }
+
+    /// 期間内の仕訳を、取込元を指定してまとめて削除する(証憑の状態は変えない。「処理待ち」に戻すと自動で再処理されて費用がかかるため)。1つの処理(トランザクション)で行い、途中で失敗したら何も消さない。
+    /// - 開始残高(ics_opening)は消さない
+    /// - 締めた期に含まれる仕訳があれば、何も消さずにエラー
+    /// - 確定済みは、include_confirmed のときだけ消す
+    /// 戻り値: 削除した件数
+    pub fn delete_period_entries(
+        &self,
+        from: &str,
+        to: &str,
+        sources: &[String],
+        include_confirmed: bool,
+    ) -> Result<usize, String> {
+        const ALLOWED: [&str; 4] = ["manual", "evidence", "ics", "mf"];
+        if sources.is_empty() || sources.iter().any(|s| !ALLOWED.contains(&s.as_str())) {
+            return Err("削除する取込元の指定が正しくありません".into());
+        }
+        let list = sources.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",");
+        let cond = format!(
+            "date >= ?1 AND date <= ?2 AND source IN ({list}){}",
+            if include_confirmed { "" } else { " AND confirmed = 0" }
+        );
+        let e = |x: rusqlite::Error| x.to_string();
+        if let Some(lock) = self.locked_through().map_err(e)? {
+            let n: i64 = self
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM entries WHERE {cond} AND date <= ?3"), params![from, to, lock], |r| r.get(0))
+                .map_err(e)?;
+            if n > 0 {
+                return Err(format!("{lock}まで締めた期の仕訳({n}件)が含まれるため、削除できません。先に「事業所設定」で締めを解除してください"));
+            }
+        }
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        tx.execute(&format!("DELETE FROM entry_lines WHERE entry_id IN (SELECT id FROM entries WHERE {cond})"), params![from, to])
+            .map_err(e)?;
+        let n = tx.execute(&format!("DELETE FROM entries WHERE {cond}"), params![from, to]).map_err(e)?;
+        tx.commit().map_err(e)?;
+        Ok(n)
     }
 
     pub fn mark_reviewed(&self, id: i64) -> rusqlite::Result<()> {
@@ -1292,7 +1429,7 @@ impl Db {
         self.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS lines (
                 aid INTEGER NOT NULL, sid INTEGER, date TEXT NOT NULL,
-                dr INTEGER NOT NULL, cr INTEGER NOT NULL, op INTEGER NOT NULL DEFAULT 0);
+                dr INTEGER NOT NULL, cr INTEGER NOT NULL, op INTEGER NOT NULL DEFAULT 0, eid INTEGER NOT NULL DEFAULT 0, lid INTEGER NOT NULL DEFAULT 0);
              DELETE FROM temp.lines;",
         )?;
 
@@ -1304,38 +1441,39 @@ impl Db {
         if !any_split {
             // 税抜に分ける必要がなければ、SQLだけで明細行をそのまま写す(件数が多くても速い)
             self.conn.execute_batch(
-                "INSERT INTO temp.lines (aid, sid, date, dr, cr, op)
+                "INSERT INTO temp.lines (aid, sid, date, dr, cr, op, eid, lid)
                    SELECT l.account_id, l.sub_id, e.date,
                           CASE WHEN l.side = 'debit' THEN l.amount ELSE 0 END,
                           CASE WHEN l.side = 'credit' THEN l.amount ELSE 0 END,
-                          CASE WHEN e.source = 'ics_opening' THEN 1 ELSE 0 END
+                          CASE WHEN e.source = 'ics_opening' THEN 1 ELSE 0 END,
+                          e.id, l.id
                    FROM entry_lines l JOIN entries e ON e.id = l.entry_id;",
             )?;
             return Ok(());
         }
-        type Row = (String, String, i64, Option<i64>, i64, String, i64, i64, Option<String>, i64);
+        type Row = (String, String, i64, Option<i64>, i64, String, i64, i64, Option<String>, i64, i64, i64);
         let rows: Vec<Row> = {
             let mut stmt = self.conn.prepare(
                 "SELECT e.date, l.side, l.account_id, l.sub_id, l.amount, l.tax_code, l.tax_amount, l.tax_rate, l.invoice_status,
-                        CASE WHEN e.source = 'ics_opening' THEN 1 ELSE 0 END
+                        CASE WHEN e.source = 'ics_opening' THEN 1 ELSE 0 END, e.id, l.id
                  FROM entry_lines l JOIN entries e ON e.id = l.entry_id",
             )?;
             let it = stmt.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?))
             })?;
             it.collect::<rusqlite::Result<_>>()?
         };
 
         let tx = self.conn.unchecked_transaction()?;
         {
-            let mut ins = tx.prepare("INSERT INTO temp.lines (aid, sid, date, dr, cr, op) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
-            for (date, side, aid, sid, amount, code, tax, rate, invoice, op) in rows {
+            let mut ins = tx.prepare("INSERT INTO temp.lines (aid, sid, date, dr, cr, op, eid, lid) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
+            for (date, side, aid, sid, amount, code, tax, rate, invoice, op, eid, lid) in rows {
                 let debit = side == "debit";
                 let put = |ins: &mut rusqlite::Statement, a: i64, sub: Option<i64>, v: i64| {
                     if debit {
-                        ins.execute(params![a, sub, date, v, 0, op])
+                        ins.execute(params![a, sub, date, v, 0, op, eid, lid])
                     } else {
-                        ins.execute(params![a, sub, date, 0, v, op])
+                        ins.execute(params![a, sub, date, 0, v, op, eid, lid])
                     }
                 };
                 let setting = effective_setting(&settings, fiscal_year_of(&date, fiscal_end_month));
@@ -1388,9 +1526,7 @@ impl Db {
                 params![from],
                 |r| r.get(0),
             )?;
-        let pre = "((a.report = '貸借対照表' AND l.date < ?2
-                      AND (?4 = '' OR (l.op = 1 AND l.date = ?4) OR (l.op = 0 AND l.date > ?4)))
-                    OR (a.report = '損益計算書' AND l.date >= ?1 AND l.date < ?2))";
+        let pre = LEDGER_PRE;
         // 開始残高の仕訳は「期首日の前日」付けだが、その日の動きではない(次の期の期首残高)ので、期間の借方・貸方には入れない
         let per = "(l.date >= ?2 AND l.date <= ?3 AND l.op = 0)";
         let sql = format!(
@@ -1453,6 +1589,163 @@ impl Db {
             }
         };
         Ok(TrialBalance { rows, prior_profit, ytd_pre_profit, period_profit, basis: basis.to_string() })
+    }
+
+    /// 総勘定元帳。残高試算表と同じ集計(税区分の表示も同じ)で、1つの科目の明細を出す。
+    /// - 前期残高: 試算表の「前期残高」と同じ
+    /// - 明細: 集計期間(from〜to)の動き。借方合計・貸方合計は試算表の「借方金額」「貸方金額」に一致する
+    /// - sub_id: None=すべての補助科目、-1=補助科目なし、それ以外=その補助科目
+    pub fn ledger(
+        &self,
+        account_id: i64,
+        sub_id: Option<i64>,
+        fy_start: &str,
+        from: &str,
+        to: &str,
+        fiscal_end_month: i64,
+        view: TaxView,
+    ) -> rusqlite::Result<Ledger> {
+        let prep = self.ledger_prep(from, to, fiscal_end_month, view)?;
+        self.ledger_one(account_id, sub_id, fy_start, from, to, &prep)
+    }
+
+    /// 動きのある科目すべての元帳(科目の並び順)。前期残高か期間の動きがある科目だけを返す
+    pub fn ledgers_all(
+        &self,
+        fy_start: &str,
+        from: &str,
+        to: &str,
+        fiscal_end_month: i64,
+        view: TaxView,
+    ) -> rusqlite::Result<Vec<Ledger>> {
+        let prep = self.ledger_prep(from, to, fiscal_end_month, view)?;
+        let ids: Vec<i64> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.id FROM accounts a WHERE a.id IN (SELECT aid FROM temp.lines) ORDER BY a.sort_order, a.id",
+            )?;
+            let it = stmt.query_map([], |r| r.get(0))?;
+            it.collect::<rusqlite::Result<_>>()?
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            let l = self.ledger_one(id, None, fy_start, from, to, &prep)?;
+            if l.rows.is_empty() && l.pre_dr == 0 && l.pre_cr == 0 {
+                continue;
+            }
+            out.push(l);
+        }
+        Ok(out)
+    }
+
+    fn ledger_prep(&self, from: &str, to: &str, fiscal_end_month: i64, view: TaxView) -> rusqlite::Result<LedgerPrep> {
+        self.build_lines(fiscal_end_month, view)?;
+        let open_date: String = self.conn.query_row(
+            "SELECT COALESCE(MAX(date), '') FROM entries WHERE source = 'ics_opening' AND date < ?1",
+            params![from],
+            |r| r.get(0),
+        )?;
+        // 相手科目: 同じ仕訳の、反対側の科目(2つ以上なら「諸口」)
+                let mut counters: std::collections::HashMap<(i64, bool), Vec<Cp>> = std::collections::HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT l.entry_id, l.side = 'debit', a.name, s.name, l.tax_code, l.tax_rate
+                 FROM entry_lines l JOIN entries e ON e.id = l.entry_id JOIN accounts a ON a.id = l.account_id
+                 LEFT JOIN sub_accounts s ON s.id = l.sub_id
+                 WHERE e.date >= ?1 AND e.date <= ?2 ORDER BY l.id",
+            )?;
+            let it = stmt.query_map(params![from, to], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, (r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?)))
+            })?;
+            for x in it {
+                let (eid, debit, cp) = x?;
+                let v = counters.entry((eid, debit)).or_default();
+                if !v.iter().any(|c| c.0 == cp.0) {
+                    v.push(cp);
+                }
+            }
+        }
+
+        Ok(LedgerPrep { open_date, counters })
+    }
+
+    fn ledger_one(
+        &self,
+        account_id: i64,
+        sub_id: Option<i64>,
+        fy_start: &str,
+        from: &str,
+        to: &str,
+        prep: &LedgerPrep,
+    ) -> rusqlite::Result<Ledger> {
+        let (open_date, counters) = (&prep.open_date, &prep.counters);
+        let (name, report, category): (String, String, String) = self.conn.query_row(
+            "SELECT name, report, category FROM accounts WHERE id = ?1",
+            params![account_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let sub_cond = "(?6 IS NULL OR (?6 = -1 AND l.sid IS NULL) OR l.sid = ?6)";
+        let (pre_dr, pre_cr): (i64, i64) = self.conn.query_row(
+            &format!(
+                "{LINES_CTE}
+                 SELECT COALESCE(SUM(CASE WHEN {LEDGER_PRE} THEN l.dr END), 0),
+                        COALESCE(SUM(CASE WHEN {LEDGER_PRE} THEN l.cr END), 0)
+                 FROM lines l JOIN accounts a ON a.id = l.aid
+                 WHERE l.aid = ?5 AND {sub_cond} AND ?3 = ?3"
+            ),
+            params![fy_start, from, to, open_date, account_id, sub_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT l.eid, l.date, l.dr, l.cr, l.sid, s.name, e.description, el.tax_code, el.tax_rate
+             FROM temp.lines l
+             JOIN entries e ON e.id = l.eid
+             LEFT JOIN entry_lines el ON el.id = l.lid
+             LEFT JOIN sub_accounts s ON s.id = l.sid
+             WHERE l.aid = ?5 AND (?6 IS NULL OR (?6 = -1 AND l.sid IS NULL) OR l.sid = ?6)
+               AND l.op = 0 AND l.date >= ?2 AND l.date <= ?3
+               AND (l.dr <> 0 OR l.cr <> 0) AND ?1 = ?1 AND ?4 = ?4
+             ORDER BY l.date, l.eid, l.rowid",
+        )?;
+        let rows = stmt.query_map(params![fy_start, from, to, open_date, account_id, sub_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for x in rows {
+            let (entry_id, date, dr, cr, sid, sub_name, description, tax_code, tax_rate) = x?;
+            // この行が借方なら、相手は貸方側
+            let (counter, counter_sub, counter_tax_code, counter_tax_rate) = match counters.get(&(entry_id, dr == 0)) {
+                Some(v) if v.len() == 1 => (v[0].0.clone(), v[0].1.clone(), v[0].2.clone(), v[0].3),
+                Some(v) if v.len() > 1 => ("諸口".to_string(), None, String::new(), 0),
+                _ => (String::new(), None, String::new(), 0),
+            };
+            out.push(LedgerRow {
+                entry_id,
+                date,
+                description,
+                counter,
+                counter_sub,
+                tax_code: tax_code.unwrap_or_default(),
+                tax_rate: tax_rate.unwrap_or(0),
+                counter_tax_code,
+                counter_tax_rate,
+                sub_id: sid,
+                sub_name,
+                dr,
+                cr,
+            });
+        }
+        Ok(Ledger { account_id, name, report, category, pre_dr, pre_cr, rows: out })
     }
 
     /// 期間内の収益・費用(損益科目のみ)
@@ -1836,6 +2129,72 @@ mod tests {
         let capital = get("元入金");
         let equity = capital.pre_cr + capital.cr + tb.prior_profit + tb.ytd_pre_profit + tb.period_profit;
         assert_eq!(cash_bal, equity);
+    }
+
+    #[test]
+    fn bulk_delete_period_entries() {
+        let db = Db::open(&temp_path("bulkdel")).unwrap();
+        add(&db, "2026-05-31", "現金", "元入金", 100); // 期首前(対象外)
+        add(&db, "2026-06-10", "現金", "売上高", 10);
+        add(&db, "2026-07-05", "現金", "売上高", 50);
+        add(&db, "2027-06-01", "現金", "売上高", 5); // 次の期(対象外)
+        let n = |db: &Db| db.count_period_entries("2026-06-01", "2027-05-31").unwrap().iter().map(|x| x.1).sum::<i64>();
+        assert_eq!(n(&db), 2);
+        assert!(db.delete_period_entries("2026-06-01", "2027-05-31", &[], false).is_err());
+        assert!(db.delete_period_entries("2026-06-01", "2027-05-31", &["x'; --".to_string()], false).is_err());
+        // 取込元が違えば消えない
+        assert_eq!(db.delete_period_entries("2026-06-01", "2027-05-31", &["mf".to_string()], false).unwrap(), 0);
+        // 締めた期が含まれるときは、何も消さない
+        db.set_locked_through(Some("2026-06-30")).unwrap();
+        assert!(db.delete_period_entries("2026-06-01", "2027-05-31", &["manual".to_string()], false).is_err());
+        assert_eq!(n(&db), 2);
+        db.set_locked_through(None).unwrap();
+        assert_eq!(db.delete_period_entries("2026-06-01", "2027-05-31", &["manual".to_string()], false).unwrap(), 2);
+        assert_eq!(n(&db), 0);
+        // 期の外の仕訳と明細は残る
+        let left: i64 = db.conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0)).unwrap();
+        let lines: i64 = db.conn.query_row("SELECT COUNT(*) FROM entry_lines", [], |r| r.get(0)).unwrap();
+        assert_eq!((left, lines), (2, 4));
+    }
+
+    #[test]
+    fn source_lock_check_is_limited_to_the_date_range() {
+        let db = Db::open(&temp_path("srclock")).unwrap();
+        let old = e(&db, "2025-06-10", "現金", "売上高", 10);
+        db.add_entry(&old, "ics", None, true, None, None).unwrap();
+        let cur = e(&db, "2026-06-10", "現金", "売上高", 20);
+        db.add_entry(&cur, "ics", None, true, None, None).unwrap();
+        db.set_locked_through(Some("2025-12-31")).unwrap();
+        // 締めた期の仕訳を含む範囲は置き換えられない。進行期だけの範囲なら置き換えられる
+        assert!(db.check_source_unlocked("ics").is_err());
+        assert!(db.check_source_unlocked_in("ics", "2025-01-01", "2026-12-31").is_err());
+        assert!(db.check_source_unlocked_in("ics", "2026-01-01", "2026-12-31").is_ok());
+    }
+
+    #[test]
+    fn ledger_matches_trial_balance() {
+        let db = Db::open(&temp_path("ledger")).unwrap();
+        add(&db, "2026-05-31", "現金", "元入金", 100);
+        add(&db, "2026-04-01", "現金", "売上高", 40);
+        add(&db, "2026-06-10", "現金", "売上高", 10);
+        add(&db, "2026-07-05", "現金", "売上高", 50);
+        add(&db, "2026-07-06", "仕入高", "現金", 20);
+        let tb = db.trial_balance("2026-06-01", "2026-07-01", "2026-07-31", 5, TaxView::Settings).unwrap();
+        for name in ["現金", "売上高", "元入金", "仕入高"] {
+            let t = tb.rows.iter().find(|r| r.name == name).unwrap();
+            let id = acc(&db, name);
+            let l = db.ledger(id, None, "2026-06-01", "2026-07-01", "2026-07-31", 5, TaxView::Settings).unwrap();
+            assert_eq!((l.pre_dr, l.pre_cr), (t.pre_dr, t.pre_cr), "{name} 前期残高");
+            assert_eq!(l.rows.iter().map(|r| r.dr).sum::<i64>(), t.dr, "{name} 借方");
+            assert_eq!(l.rows.iter().map(|r| r.cr).sum::<i64>(), t.cr, "{name} 貸方");
+        }
+        let all = db.ledgers_all("2026-06-01", "2026-07-01", "2026-07-31", 5, TaxView::Settings).unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(all.iter().all(|l| l.name != "仮払消費税"));
+        let cash = db.ledger(acc(&db, "現金"), None, "2026-06-01", "2026-07-01", "2026-07-31", 5, TaxView::Settings).unwrap();
+        assert_eq!(cash.rows.len(), 2);
+        assert_eq!((cash.rows[0].date.as_str(), cash.rows[0].counter.as_str()), ("2026-07-05", "売上高"));
+        assert_eq!(cash.rows[1].counter, "仕入高");
     }
 
     #[test]

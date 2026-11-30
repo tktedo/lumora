@@ -13,6 +13,8 @@ export type Row = {
   bal: number; // 期間残高
   ratio: number | null; // 構成比(%)
   ratioEligible: boolean;
+  /** 前期比較: 前期の構成比(%) */
+  prevRatio?: number | null;
   /** 前期比較: 前期の期間残高(比較しないときは undefined) */
   prev?: number;
   /** 科目行: 科目のID。補助科目があるとき hasSubs が true */
@@ -20,6 +22,8 @@ export type Row = {
   hasSubs?: boolean;
   /** 補助科目の行: 親の科目のID(開閉の対象) */
   parent?: number;
+  /** 補助科目の行: 補助科目のID(補助科目なしは -1)。元帳へのリンクに使う */
+  subId?: number;
 };
 
 type Cols = { pre: number; dr: number; cr: number; bal: number; preNet: number; balNet: number; cmp: number; cmpNet: number };
@@ -44,7 +48,7 @@ const BS_DEBIT = new Set([
 const PL_CREDIT = new Set(["売上高", "営業外収益", "特別利益"]);
 
 type Nature = "dr" | "cr";
-const natureOf = (report: Report, category: string): Nature =>
+export const natureOf = (report: Report, category: string): Nature =>
   report === "貸借対照表" ? (BS_DEBIT.has(category) ? "dr" : "cr") : PL_CREDIT.has(category) ? "cr" : "dr";
 
 function colsFrom(r: Pick<TbRow, "pre_dr" | "pre_cr" | "dr" | "cr">, nature: Nature): Cols {
@@ -197,6 +201,7 @@ function renderCat(node: CatNode, ctx: Ctx): Rendered {
         if (isZero(s.cols)) continue;
         const subRow = mkRow("sub", s.name ?? "補助科目なし", s.cols, false);
         subRow.parent = a.id;
+        subRow.subId = s.id ?? -1;
         rows.push(subRow);
       }
     }
@@ -245,6 +250,8 @@ export function buildTrialBalance(report: Report, data: TrialBalanceData, prior:
     ...data.rows.map((r) => ({ r, isPrior: false })),
     ...(prior ? prior.rows.map((r) => ({ r, isPrior: true })) : []),
   ];
+  // 前期のデータに補助科目の内訳がないとき(月別の集計を使うとき)は、科目の合計にだけ足す
+  const priorHasSubs = !!prior && prior.rows.some((r) => r.sub_id !== null);
   for (const { r, isPrior } of all) {
     if (r.report !== report) continue;
     let cols = colsFrom(r, natureOf(report, r.category));
@@ -255,7 +262,15 @@ export function buildTrialBalance(report: Report, data: TrialBalanceData, prior:
       aggs.set(r.account_id, a);
     }
     a.total = addCols(a.total, cols);
-    a.subs.push({ id: r.sub_id, name: r.sub_name, cols });
+    if (isPrior && !priorHasSubs) continue;
+    // 同じ補助科目は、今期と前期を1行にまとめる(枝番ごとに今期・前年同期を並べる)
+    const same = a.subs.find((s) => s.id === r.sub_id);
+    if (same) {
+      same.cols = addCols(same.cols, cols);
+      if (!same.name) same.name = r.sub_name;
+    } else {
+      a.subs.push({ id: r.sub_id, name: r.sub_name, cols });
+    }
   }
   const byCat = new Map<string, Agg[]>();
   [...aggs.values()]
@@ -297,6 +312,11 @@ export function buildTrialBalance(report: Report, data: TrialBalanceData, prior:
   const denom = out.find((r) => r.label === denomLabel)?.bal ?? 0;
   if (denom !== 0) {
     for (const r of out) if (r.ratioEligible) r.ratio = (r.bal / denom) * 100;
+  }
+  // 前期の構成比(前期の売上高合計に対する割合)
+  const prevDenom = out.find((r) => r.label === denomLabel)?.prev ?? 0;
+  if (prior && prevDenom !== 0) {
+    for (const r of out) if (r.ratioEligible) r.prevRatio = ((r.prev ?? 0) / prevDenom) * 100;
   }
   return out;
 }

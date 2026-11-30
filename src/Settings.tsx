@@ -69,7 +69,22 @@ export default function Settings() {
   return (
     <div style={{ maxWidth: 640 }}>
       <h2>設定</h2>
-      <h3 style={{ marginTop: 0 }}>LumoraStorage(資料の置き場)</h3>
+      <h3 style={{ marginTop: 0 }}>自動処理</h3>
+      <label className="mf-check" style={{ display: "flex" }}>
+        <input
+          type="checkbox"
+          checked={status?.auto_process ?? true}
+          onChange={async (e) => {
+            await api.setAutoProcess(e.target.checked);
+            window.dispatchEvent(new Event("auto-process-changed"));
+            load();
+          }}
+        />
+        10秒ごとに、処理待ちの証憑をAIで仕訳にする(オフにすると、Claude APIの費用がかからなくなります)
+      </label>
+      <p className="sub">オフでも、証憑ファイルの登録と LumoraStorage の振り分けは続きます。処理待ちのまま残り、画面の「今すぐスキャン」を押したときだけ処理します。</p>
+      <hr />
+      <h3>LumoraStorage(資料の置き場)</h3>
       <p className="sub">
         顧問先がバラバラの資料を、このフォルダのトップにPDFで置きます。各ファイルの先頭に、顧問先の表紙(QRコード付き)を付けてください。
         Lumoraが定期的に巡回し、表紙の顧問先IDで振り分けて、表紙を外した1ページずつのPDFを、顧問先の証憑フォルダの「未処理」に置きます。
@@ -177,7 +192,7 @@ export default function Settings() {
             setMessage("");
             try {
               await api.saveModel(model);
-              setMessage("モデルを保存しました。エラーになった証憑は証憑タブの「再試行」で再実行できます。");
+              setMessage("モデルを保存しました。エラーになった証憑は「証憑フォルダ」の「再試行」で再実行できます。");
               load();
             } catch (e) {
               setError(String(e));

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { api, type Account, type Client, type Entry, type SubAccount } from "./api";
 import { prevDay, yen } from "./util";
+import { IcsOpeningImport } from "./IcsOpeningImport";
 
 type Props = {
   client: Client;
@@ -171,7 +172,7 @@ export default function OpeningBalance({ client, accounts, subs, entries, onChan
     <div style={{ maxWidth: 1000 }}>
       <h3 style={{ marginTop: 0 }}>開始残高</h3>
       {noPeriod ? (
-        <div className="banner warn">会計期間が未設定です。「概要」タブで、会計期間(期首日)を設定してください。</div>
+        <div className="banner warn">会計期間が未設定です。「事業所設定」で、会計期間(期首日)を設定してください。</div>
       ) : (
         <p className="sub">
           期首日({client.period_from})の前日付け({prevDay(client.period_from)})の仕訳として保存します。
@@ -179,12 +180,23 @@ export default function OpeningBalance({ client, accounts, subs, entries, onChan
           {existing ? " すでに開始残高があります。保存すると置き換わります。" : ""}
         </p>
       )}
-      <div className="row" style={{ alignItems: "center", marginBottom: 8 }}>
-        <button onClick={importMf} disabled={busy || noPeriod}>MFの開始残高CSVから取り込む…</button>
-        <span className="sub">
-          MFの「各種設定 → 開始残高 → CSVでの開始残高の編集」でエクスポートしたCSV。Lumoraにない科目・補助科目も作ります。
-        </span>
-      </div>
+      <details style={{ marginBottom: 8 }} open={client.software === "mf"}>
+        <summary>MFの開始残高CSVから取り込む</summary>
+        <div className="row" style={{ alignItems: "center", margin: "8px 0" }}>
+          <button onClick={importMf} disabled={busy || noPeriod}>CSVを選んで取り込む…</button>
+          <span className="sub">
+            MFの「各種設定 → 開始残高 → CSVでの開始残高の編集」でエクスポートしたCSV。Lumoraにない科目・補助科目も作ります。
+          </span>
+        </div>
+      </details>
+      <details style={{ marginBottom: 8 }} open={client.software === "ics"}>
+        <summary>ICSの試算表CSVから取り込む</summary>
+        {noPeriod ? (
+          <div className="sub">会計期間を設定すると取り込めます。</div>
+        ) : (
+          <IcsOpeningImport client={client} accounts={accounts} onChanged={onChanged} />
+        )}
+      </details>
       {error && <div className="error" style={{ whiteSpace: "pre-wrap" }}>{error}</div>}
       {msg && <div className="ok">{msg}</div>}
 

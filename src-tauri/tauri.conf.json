@@ -10,7 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [{ "title": "Lumora", "width": 1200, "height": 780 }],
+    "windows": [{ "title": "Lumora", "width": 1200, "height": 780, "maximized": true }],
     "security": { "csp": null }
   },
   "bundle": {

@@ -96,6 +96,90 @@ function dedupeTax(lines: LineDraft[]): LineDraft[] {
   return lines;
 }
 
+/** 科目の入力欄。確定したあとは「現金（101）」の形で表示する。欄に入ると、コードか名前で絞り込める(コードが一致したら、その科目に決まる) */
+function AccountPicker({ account, accounts, onPick }: { account: Account | undefined; accounts: Account[]; onPick: (id: number) => void }) {
+  const [text, setText] = useState("");
+  const [focus, setFocus] = useState(false);
+  const [cursor, setCursor] = useState(0);
+  const t = text.trim();
+  const label = account ? `${account.name}（${account.search_key}）` : "";
+  const candidates = useMemo(() => {
+    if (t === "") return accounts;
+    return accounts
+      .filter((a) => a.search_key.startsWith(t) || a.name.includes(t))
+      .sort((x, y) => Number(!x.search_key.startsWith(t)) - Number(!y.search_key.startsWith(t)) || x.search_key.localeCompare(y.search_key, "ja", { numeric: true }))
+      .slice(0, 12);
+  }, [accounts, t]);
+  const bad = t !== "" && candidates.length === 0;
+  const choose = (a: Account) => {
+    if (a.id !== account?.id) onPick(a.id);
+    setText("");
+    setFocus(false);
+  };
+  return (
+    <div className="code-wrap">
+      <input
+        className={"acc-input" + (bad ? " unmapped" : "")}
+        value={focus ? text : label}
+        placeholder="科目コード or 科目名"
+        title={bad ? "該当する科目がありません" : "科目コードか科目名を入力すると、該当する科目が出ます"}
+        onFocus={(e) => {
+          setText("");
+          setFocus(true);
+          const i = accounts.findIndex((a) => a.id === account?.id);
+          setCursor(Math.max(i, 0));
+          e.currentTarget.select();
+        }}
+        onBlur={() => {
+          setFocus(false);
+          setText("");
+        }}
+        onChange={(e) => {
+          setText(e.target.value);
+          setCursor(0);
+          const h = accounts.find((a) => a.search_key === e.target.value.trim());
+          if (h && h.id !== account?.id) onPick(h.id);
+        }}
+        onKeyDown={(e) => {
+          if (candidates.length === 0) return;
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setCursor((c) => Math.min(c + 1, candidates.length - 1));
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setCursor((c) => Math.max(c - 1, 0));
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            choose(candidates[Math.min(cursor, candidates.length - 1)]);
+            (e.target as HTMLInputElement).blur();
+          } else if (e.key === "Escape") {
+            (e.target as HTMLInputElement).blur();
+          }
+        }}
+      />
+      {focus && candidates.length > 0 && (
+        <ul className="code-pop">
+          {candidates.map((a, i) => (
+            <li
+              key={a.id}
+              className={i === cursor ? "on" : ""}
+              ref={(el) => {
+                if (el && i === cursor) el.scrollIntoView({ block: "nearest" });
+              }}
+              onMouseDown={(e) => { e.preventDefault(); choose(a); }}
+              onMouseEnter={() => setCursor(i)}
+            >
+              <span className="code-pop-code">{a.search_key}</span>
+              {a.name}
+              <span className="sub"> {a.category}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export default function EntryForm({ client, accounts, subs, taxSettings, editing, onSaved, onDoneEditing, preset, onDonePreset, recent, onEditEntry }: Props) {
   const clientId = client.id;
   const [date, setDate] = useState(ymd(new Date()));
@@ -105,6 +189,8 @@ export default function EntryForm({ client, accounts, subs, taxSettings, editing
   const [closing, setClosing] = useState(false);
   // 登録したあとも、入力内容(日付・摘要・借方貸方)を残す
   const [keep, setKeep] = useState(false);
+  // 直前に登録した仕訳の番号(仕訳No)
+  const [lastNo, setLastNo] = useState<number | null>(null);
   const [addingSubFor, setAddingSubFor] = useState<number | null>(null);
   const [newSub, setNewSub] = useState("");
 
@@ -144,17 +230,6 @@ export default function EntryForm({ client, accounts, subs, taxSettings, editing
   );
   const isTaxableClient = setting.status === "taxable";
 
-  const groups = useMemo(() => {
-    const g: { label: string; items: Account[] }[] = [];
-    for (const a of accounts) {
-      const label = `${a.report === "貸借対照表" ? "BS" : "PL"} / ${a.category}`;
-      const last = g[g.length - 1];
-      if (last && last.label === label) last.items.push(a);
-      else g.push({ label, items: [a] });
-    }
-    return g;
-  }, [accounts]);
-
   const update = (key: number, patch: Partial<LineDraft>) =>
     setLines((ls) => dedupeTax(ls.map((l) => (l.key === key ? { ...l, ...patch } : l))));
 
@@ -167,6 +242,16 @@ export default function EntryForm({ client, accounts, subs, taxSettings, editing
       taxCode: code,
       taxRate: isTaxable(code) ? acc?.default_tax_rate || 10 : 0,
       taxAmount: "",
+      // 課税仕入れは、科目に設定した仕入先のインボイスの既定値(免税事業者からの仕入れなど)を入れる
+      invoice: isPurchaseKind(code) ? ((acc?.default_invoice ?? "") as "" | InvoiceStatus) : "",
+    });
+  };
+  // 補助科目(仕入先など)を選んだとき、その補助科目にインボイスの既定値があれば入れる
+  const changeSub = (line: LineDraft, subId: string) => {
+    const s = subs.find((x) => String(x.id) === subId);
+    update(line.key, {
+      sub: subId,
+      ...(s?.default_invoice && isPurchaseKind(line.taxCode) ? { invoice: s.default_invoice as InvoiceStatus } : {}),
     });
   };
 
@@ -256,7 +341,8 @@ export default function EntryForm({ client, accounts, subs, taxSettings, editing
         await api.updateEntry(clientId, editing.id, entry, closing);
         onDoneEditing();
       } else {
-        await api.addEntry(clientId, entry, closing);
+        const no = await api.addEntry(clientId, entry, closing);
+        setLastNo(no);
         if (!keep) {
           setDescription("");
           setLines([blankLine("debit"), blankLine("credit")]);
@@ -275,18 +361,15 @@ export default function EntryForm({ client, accounts, subs, taxSettings, editing
     return (
       <div key={l.key} className="rv-line">
         <div className="rv-ln">
-          <select value={l.account} onChange={(e) => changeAccount(l, e.target.value)} title="科目">
-            <option value="">科目を選択…</option>
-            {groups.map((g) => (
-              <optgroup key={g.label} label={g.label}>
-                {g.items.map((a) => (
-                  <option key={a.id} value={a.id}>{a.name}</option>
-                ))}
-              </optgroup>
-            ))}
-          </select>
+          <div className="rv-acc">
+            <AccountPicker
+              account={accounts.find((a) => String(a.id) === l.account)}
+              accounts={accounts}
+              onPick={(id) => changeAccount(l, String(id))}
+            />
+          </div>
           <div className="rv-subcell">
-            <select value={l.sub} disabled={!l.account} onChange={(e) => update(l.key, { sub: e.target.value })} title="補助科目">
+            <select value={l.sub} disabled={!l.account} onChange={(e) => changeSub(l, e.target.value)} title="補助科目">
               <option value="">補助なし</option>
               {accountSubs.map((s) => (
                 <option key={s.id} value={s.id}>{s.name}</option>
@@ -378,6 +461,12 @@ export default function EntryForm({ client, accounts, subs, taxSettings, editing
 
       <div className="rv-meta" style={{ marginBottom: 10 }}>
         <div>
+          <label>仕訳No</label>
+          <div className="entry-no" title="入力した順の番号です。仕訳帳で、入力順に並べて探せます">
+            {editing ? editing.id : lastNo ? `次: 登録時に採番(前回 ${lastNo})` : "登録時に採番"}
+          </div>
+        </div>
+        <div>
           <label>取引日</label>
           <input
             type="date"
@@ -436,17 +525,19 @@ export default function EntryForm({ client, accounts, subs, taxSettings, editing
         {!editing && preset && <button style={{ marginTop: 14 }} onClick={() => onDonePreset?.()}>やめる</button>}
       </div>
       {error && <div className="error">{error}</div>}
+      {!editing && lastNo !== null && !error && <div className="ok">仕訳No.{lastNo} を登録しました</div>}
 
       {!editing && !preset && recent && recent.length > 0 && (
         <div style={{ marginTop: 22 }}>
           <h3 style={{ margin: "0 0 6px" }}>最近の仕訳</h3>
           <table>
             <thead>
-              <tr><th>取引日</th><th>摘要</th><th>借方</th><th>貸方</th><th className="num">金額</th><th>状態</th><th /></tr>
+              <tr><th className="num">仕訳No</th><th>取引日</th><th>摘要</th><th>借方</th><th>貸方</th><th className="num">金額</th><th>状態</th><th /></tr>
             </thead>
             <tbody>
               {[...recent].sort((a, b) => b.id - a.id).slice(0, 10).map((e) => (
                 <tr key={e.id} className={e.confirmed ? "confirmed" : ""}>
+                  <td className="num">{e.id}</td>
                   <td>{e.date}</td>
                   <td>{e.description}</td>
                   <td>{e.lines.filter((l) => l.side === "debit").map((l) => sideLabel(l.account, l.sub)).join("、")}</td>

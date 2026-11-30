@@ -51,18 +51,54 @@ fn parse_num(s: &str) -> Option<i64> {
 fn parse_tb(text: &str, use_previous: bool) -> Result<Vec<TbLine>, String> {
     let mut blocks: Vec<usize> = Vec::new();
     let mut sections: Vec<u8> = Vec::new();
-    let mut out = Vec::new();
+    // 左右2列の表を、1行ずつ交互に読むので、列ごとに分けて持つ(枝番は「同じ列の直前の科目」の下にあるため、列が混ざると親を見失う)
+    let mut per_block: Vec<Vec<TbLine>> = Vec::new();
+    // ページの見出し(「資産の部」「負債本支店主勘定の部」など)の、列の位置と区分。表の見出し行で、各列に当てる
+    let mut titles: Vec<(usize, u8)> = Vec::new();
     for line in text.lines() {
         let c = split_csv(line);
-        if blocks.is_empty() {
-            // 貸借対照表の見出し行(勘定科目 … 前月残高 … 当月残高)
-            let starts: Vec<usize> = (0..c.len())
-                .filter(|&i| normalize(&c[i]) == "勘定科目" && c.get(i + 2).map(|h| normalize(h)) == Some("前月残高".into()))
+        // 数字のない行にある「…の部」が、ページの見出し(データの行の余白にある「資産の部」などは使わない)
+        if !c.iter().any(|f| parse_num(f).is_some()) {
+            let found: Vec<(usize, u8)> = c
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| {
+                    let n = normalize(f);
+                    if !n.ends_with("の部") {
+                        return None;
+                    }
+                    let sec = if n.contains("純資産") { 2 } else if n.contains("負債") { 1 } else if n.contains("資産") { 0 } else { return None };
+                    Some((i, sec))
+                })
                 .collect();
-            if !starts.is_empty() {
-                sections = starts.iter().enumerate().map(|(k, _)| if k == 0 { 0 } else { 1 }).collect();
+            if !found.is_empty() {
+                titles = found;
+            }
+        }
+        // 貸借対照表の見出し行(勘定科目 … 前月残高 … 当月残高)。ページごとに繰り返される
+        let starts: Vec<usize> = (0..c.len())
+            .filter(|&i| normalize(&c[i]) == "勘定科目" && c.get(i + 2).map(|h| normalize(h)) == Some("前月残高".into()))
+            .collect();
+        if !starts.is_empty() && (blocks.is_empty() || starts == blocks) {
+            // 列ごとの区分は、直前のページ見出しから。なければ、左=資産・右=負債
+            sections = starts
+                .iter()
+                .enumerate()
+                .map(|(k, &st)| {
+                    titles
+                        .iter()
+                        .find(|(i, _)| *i >= st && *i < st + 9)
+                        .map(|(_, sec)| *sec)
+                        .unwrap_or(if k == 0 { 0 } else { 1 })
+                })
+                .collect();
+            if blocks.is_empty() {
+                per_block = starts.iter().map(|_| Vec::new()).collect();
                 blocks = starts;
             }
+            continue;
+        }
+        if blocks.is_empty() {
             continue;
         }
         if c.iter().any(|f| normalize(f) == "損益計算書") {
@@ -77,9 +113,9 @@ fn parse_tb(text: &str, use_previous: bool) -> Result<Vec<TbLine>, String> {
             let code: Option<i64> = c.get(s + 1).and_then(|f| f.trim().parse().ok());
             let bal = c.get(if use_previous { s + 2 } else { s + 5 }).and_then(|f| parse_num(f));
             match (code, bal) {
-                (Some(code), Some(bal)) => out.push(TbLine { section: sections[k], code: Some(code), name, balance: bal }),
+                (Some(code), Some(bal)) => per_block[k].push(TbLine { section: sections[k], code: Some(code), name, balance: bal }),
                 (None, Some(bal)) if key == "繰越利益剰余金" => {
-                    out.push(TbLine { section: 2, code: None, name, balance: bal })
+                    per_block[k].push(TbLine { section: 2, code: None, name, balance: bal })
                 }
                 _ => {}
             }
@@ -94,7 +130,7 @@ fn parse_tb(text: &str, use_previous: bool) -> Result<Vec<TbLine>, String> {
     if blocks.is_empty() {
         return Err("ICSの試算表(貸借対照表)として読み取れません(「勘定科目」「前月残高」の見出しがありません)".into());
     }
-    Ok(out)
+    Ok(per_block.into_iter().flatten().collect())
 }
 
 struct Built {
@@ -137,7 +173,7 @@ fn build(db: &Db, text: &str, use_previous: bool) -> Result<Built, String> {
 
     let mut built = Built { lines: Vec::new(), missing: Vec::new() };
     let mut resolved: Vec<(i64, i64)> = Vec::new();
-    let mut unresolved: Vec<(i64, String, u8)> = Vec::new();
+    let mut unresolved: Vec<(i64, String, u8, String)> = Vec::new();
     for a in &accs {
         let r = a.row;
         let acc = match r.code {
@@ -145,7 +181,16 @@ fn build(db: &Db, text: &str, use_previous: bool) -> Result<Built, String> {
                 Some(id) => accounts.iter().find(|x| x.id == id).cloned(),
                 None => {
                     if !unresolved.iter().any(|m| m.0 == code) {
-                        unresolved.push((code, r.name.clone(), r.section));
+                        // どの行の近くに出てきたかを、画面で示す(枝番の行が科目として扱われたときに、見分けられるように)
+                        let section = ["資産の部", "負債の部", "純資産の部"].get(r.section as usize).copied().unwrap_or("");
+                        let prev = tb
+                            .iter()
+                            .position(|x| std::ptr::eq(x, r))
+                            .and_then(|i| i.checked_sub(1))
+                            .map(|i| format!("、直前の行: {}", tb[i].name.trim()))
+                            .unwrap_or_default();
+                        let hint = format!("{section}・残高 {}円{prev}", r.balance);
+                        unresolved.push((code, r.name.clone(), r.section, hint));
                     }
                     None
                 }
@@ -175,9 +220,9 @@ fn build(db: &Db, text: &str, use_previous: bool) -> Result<Built, String> {
             built.lines.push((acc.clone(), None, side, amt));
         }
     }
-    for (code, name, section) in unresolved {
+    for (code, name, section, hint) in unresolved {
         let template_id = template_for(&name, code, &accounts, &resolved).or_else(|| guess_template_bs(&name, section, &accounts));
-        built.missing.push(MissingAccount { code, name: normalize(&name), uses: 1, template_id });
+        built.missing.push(MissingAccount { code, name: normalize(&name), uses: 1, template_id, hint });
     }
     Ok(built)
 }
@@ -373,4 +418,64 @@ pub fn save(db: &Db, client: &Client, inputs: &[OpeningInput]) -> Result<Opening
     let id = db.add_entry(&entry, SOURCE, None, false, None, Some("画面から入力した開始残高"))?;
     db.confirm_entries(&[id]).map_err(|e| e.to_string())?;
     Ok(OpeningImportResult { lines: count, total, replaced: existing })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 左(資産)と右(負債)の2列の試算表でも、右列の枝番は、右列の直前の科目の下に並ぶ
+    #[test]
+    fn two_column_trial_balance_keeps_branches_under_their_own_column() {
+        let csv = "\
+勘定科目,コード,前月残高,借方,貸方,当月残高,勘定科目,コード,前月残高,借方,貸方,当月残高
+現金,101,1000,0,0,1000,買掛金,201,5000,0,0,5000
+普通預金,102,2000,0,0,2000,㈱サンプル商会,1,3000,0,0,3000
+,,,,,,㈱例示商店,2,2000,0,0,2000
+資産合計,,3000,0,0,3000,負債合計,,5000,0,0,5000
+";
+        let tb = parse_tb(csv, false).unwrap();
+        let names: Vec<&str> = tb.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["現金", "普通預金", "買掛金", "㈱サンプル商会", "㈱例示商店"]);
+        assert_eq!(tb[2].section, 1);
+        assert_eq!(tb[3].section, 1);
+    }
+
+    /// 1ページ目が左右とも資産、2ページ目が左右とも負債・純資産の構成(個人の試算表)。区分はページの見出しで決まる
+    #[test]
+    fn sections_follow_page_titles() {
+        let csv = "\
+,,,,,,資　産　の　部,,,,,,,,,資　産　の　部,,
+,,,勘定科目,,前月残高,借方発生,貸方発生,当月残高,,,,勘定科目,,前月残高,借方発生,貸方発生,当月残高
+,,,現　　金,101,1000,0,0,1000,,,,建　　物,161,500,0,0,500
+,,,売　掛　金,123,2000,0,0,2000,,,,資　産　合　計,,3500,0,0,3500
+,,,㈱サンプル商会,1,2000,0,0,2000,,,,,,,,,
+,,,,,,,,,,,,,,,,,,
+,,,,,,負債本支店主勘定の部,,,,,,,,,負債本支店主勘定の部,,
+,,,勘定科目,,前月残高,借方発生,貸方発生,当月残高,,,,勘定科目,,前月残高,借方発生,貸方発生,当月残高
+,,,買　掛　金,213,1500,0,0,1500,,,,負　債　合　計,,1500,0,0,1500
+,,,㈱例示商店,1,1500,0,0,1500,,,,元　入　金,311,2000,0,0,2000
+";
+        let tb = parse_tb(csv, true).unwrap();
+        let sec = |name: &str| tb.iter().find(|l| l.name.contains(name)).map(|l| l.section);
+        assert_eq!(sec("現"), Some(0));
+        assert_eq!(sec("建"), Some(0), "右列も、1ページ目は資産");
+        assert_eq!(sec("買"), Some(1), "左列も、2ページ目は負債");
+        assert_eq!(sec("例示"), Some(1));
+        assert_eq!(sec("元"), Some(2), "負債合計のあとは純資産");
+        let assets: i64 = tb.iter().filter(|l| l.section == 0 && l.code.unwrap_or(0) >= 100).map(|l| l.balance).sum();
+        assert_eq!(assets, 3500);
+    }
+
+    /// 環境変数 ICS_TB_CSV に、期首が「前月残高」になる試算表(進行期の1月〜期末など)のパスを渡すと、
+    /// 科目の行(枝番を除く)の残高が 資産=負債+純資産 になることを確認する(未指定なら何もしない)
+    #[test]
+    fn real_trial_balance_sections_balance() {
+        let Ok(path) = std::env::var("ICS_TB_CSV") else { return };
+        let text = crate::ics::decode_text(&std::fs::read(&path).unwrap());
+        let tb = parse_tb(&text, true).unwrap();
+        let sum = |sec: u8| -> i64 { tb.iter().filter(|l| l.section == sec && l.code.unwrap_or(0) >= 100).map(|l| l.balance).sum() };
+        println!("資産 {} / 負債 {} / 純資産 {}", sum(0), sum(1), sum(2));
+        assert_eq!(sum(0), sum(1) + sum(2));
+    }
 }

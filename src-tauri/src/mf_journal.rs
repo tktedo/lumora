@@ -449,7 +449,9 @@ fn import_inner(db: &Db, text: &str, until: Option<&str>) -> Result<ImportResult
                     )
                     .map_err(s)?;
                 result.created_accounts += 1;
-                db.conn.last_insert_rowid()
+                let id = db.conn.last_insert_rowid();
+                db.ensure_account_codes().map_err(s)?;
+                id
             }
         };
         account_ids.insert(name, id);

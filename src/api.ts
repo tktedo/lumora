@@ -70,11 +70,17 @@ export type Account = {
   category: string;
   statement_item: string;
   tax_class: string;
+  /** 検索キー(入力のときの呼び出しコード) */
+  search_key: string;
+  /** 使用する(オフだと、入力の選択肢とAIの候補から外れる) */
+  enabled: boolean;
+  /** 課税仕入れのときの、仕入先のインボイスの既定値: ""(指定なし) / registered / unregistered(未登録=免税事業者など) */
+  default_invoice: "" | InvoiceStatus;
   /** 税区分の既定値(freeeの税区分から換算) */
   default_tax_code: TaxCode;
   default_tax_rate: number;
 };
-export type SubAccount = { id: number; account_id: number; name: string; /** ICSの枝番 */ ics_branch: number | null };
+export type SubAccount = { id: number; account_id: number; name: string; search_key: string; default_invoice: "" | InvoiceStatus; /** ICSの枝番 */ ics_branch: number | null };
 
 export type Side = "debit" | "credit";
 
@@ -158,6 +164,30 @@ export type TbRow = {
   dr: number;
   cr: number;
 };
+export type LedgerRow = {
+  entry_id: number;
+  date: string;
+  description: string;
+  counter: string;
+  counter_sub: string | null;
+  tax_code: string;
+  tax_rate: number;
+  counter_tax_code: string;
+  counter_tax_rate: number;
+  sub_id: number | null;
+  sub_name: string | null;
+  dr: number;
+  cr: number;
+};
+export type LedgerData = {
+  account_id: number;
+  name: string;
+  report: "貸借対照表" | "損益計算書";
+  category: string;
+  pre_dr: number;
+  pre_cr: number;
+  rows: LedgerRow[];
+};
 export type TrialBalanceData = {
   rows: TbRow[];
   prior_profit: number;
@@ -187,7 +217,7 @@ export type IcsInfo = {
 export type AccountImportResult = { accounts: number; auto_mapped: number };
 export type BranchImportResult = { linked: number; created: number; skipped: string[] };
 export type ImportResult = { imported: number; skipped: number; errors: string[] };
-export type MissingAccount = { code: number; name: string; uses: number; template_id: number | null };
+export type MissingAccount = { code: number; name: string; uses: number; template_id: number | null; hint?: string };
 export type JournalPreview = {
   rows: number;
   entries: number;
@@ -308,9 +338,16 @@ export type ProcessorStatus = {
   provider: Provider;
   local_model: string;
   last_error: string | null;
+  /** 自動処理(巡回して証憑を仕訳にする)をするか */
+  auto_process: boolean;
 };
+export type BackupInfo = { file: string; reason: string; created: string; size: number };
 
 export const api = {
+  setAutoProcess: (enabled: boolean) => invoke<void>("set_auto_process", { enabled }),
+  listBackups: (clientId: number) => invoke<BackupInfo[]>("list_backups", { clientId }),
+  backupNow: (clientId: number) => invoke<void>("backup_now", { clientId }),
+  restoreBackup: (clientId: number, file: string) => invoke<void>("restore_backup", { clientId, file }),
   listClients: () => invoke<Client[]>("list_clients"),
   addClient: (client: NewClient) => invoke<Client>("add_client", { client }),
   updateClient: (id: number, client: NewClient) => invoke<void>("update_client", { id, client }),
@@ -318,12 +355,25 @@ export const api = {
   listAccounts: (clientId: number) => invoke<Account[]>("list_accounts", { clientId }),
   listEntries: (clientId: number) => invoke<Entry[]>("list_entries", { clientId }),
   listSubAccounts: (clientId: number) => invoke<SubAccount[]>("list_sub_accounts", { clientId }),
+  addAccount: (clientId: number, report: string, category: string, statementItem: string, name: string, taxClass: string) =>
+    invoke<number>("add_account", { clientId, report, category, statementItem, name, taxClass }),
+  updateAccount: (clientId: number, id: number, name: string, taxClass: string, searchKey: string, enabled: boolean, defaultInvoice: string) =>
+    invoke<void>("update_account", { clientId, id, name, taxClass, searchKey, enabled, defaultInvoice }),
+  deleteAccount: (clientId: number, id: number) => invoke<void>("delete_account", { clientId, id }),
+  updateSubAccount: (clientId: number, id: number, name: string, searchKey: string, defaultInvoice: string) =>
+    invoke<void>("update_sub_account", { clientId, id, name, searchKey, defaultInvoice }),
+  deleteSubAccount: (clientId: number, id: number) => invoke<void>("delete_sub_account", { clientId, id }),
   addSubAccount: (clientId: number, accountId: number, name: string) =>
     invoke<number>("add_sub_account", { clientId, accountId, name }),
+  /** 登録した仕訳の番号(仕訳No)を返す */
   addEntry: (clientId: number, entry: NewEntry, closing?: boolean) =>
-    invoke<void>("add_entry", { clientId, entry, closing }),
+    invoke<number>("add_entry", { clientId, entry, closing }),
   updateEntry: (clientId: number, id: number, entry: NewEntry, closing?: boolean) =>
     invoke<void>("update_entry", { clientId, id, entry, closing }),
+  countPeriodEntries: (clientId: number, from: string, to: string) =>
+    invoke<[string, number, number][]>("count_period_entries", { clientId, from, to }),
+  deletePeriodEntries: (clientId: number, from: string, to: string, sources: string[], includeConfirmed: boolean) =>
+    invoke<number>("delete_period_entries", { clientId, from, to, sources, includeConfirmed }),
   deleteEntry: (clientId: number, id: number) => invoke<void>("delete_entry", { clientId, id }),
   markReviewed: (clientId: number, id: number) => invoke<void>("mark_reviewed", { clientId, id }),
   confirmEntries: (clientId: number, ids: number[]) => invoke<number>("confirm_entries", { clientId, ids }),
@@ -353,8 +403,8 @@ export const api = {
   importIcsPrior: (clientId: number, path: string) => invoke<PriorImportResult>("import_ics_prior", { clientId, path }),
   priorYearStatus: (clientId: number) => invoke<PriorStatus>("prior_year_status", { clientId }),
   clearPriorYear: (clientId: number) => invoke<number>("clear_prior_year", { clientId }),
-  priorYearTrialBalance: (clientId: number, from: string, to: string) =>
-    invoke<TrialBalanceData>("prior_year_trial_balance", { clientId, from, to }),
+  priorYearTrialBalance: (clientId: number, fyStart: string, from: string, to: string, taxView: TaxView) =>
+    invoke<TrialBalanceData>("prior_year_trial_balance", { clientId, fyStart, from, to, taxView }),
   priorYearMonthly: (clientId: number, from: string, to: string) =>
     invoke<MonthRow[]>("prior_year_monthly", { clientId, from, to }),
   icsOpeningPreview: (clientId: number, path: string, usePrevious: boolean) =>
@@ -385,6 +435,12 @@ export const api = {
     invoke<ExportResult>("export_mf", { clientId, path, from, to }),
   saveTextFile: (path: string, content: string) => invoke<void>("save_text_file", { path, content }),
 
+  /** 総勘定元帳。subId は 未指定=すべて / -1=補助科目なし */
+  generalLedger: (clientId: number, accountId: number, subId: number | null, fyStart: string, from: string, to: string, taxView: TaxView) =>
+    invoke<LedgerData>("general_ledger", { clientId, accountId, subId, fyStart, from, to, taxView }),
+  /** すべての科目の元帳(動きのある科目だけ) */
+  generalLedgerAll: (clientId: number, fyStart: string, from: string, to: string, taxView: TaxView) =>
+    invoke<LedgerData[]>("general_ledger_all", { clientId, fyStart, from, to, taxView }),
   trialBalance: (clientId: number, fyStart: string, from: string, to: string, taxView: TaxView) =>
     invoke<TrialBalanceData>("trial_balance", { clientId, fyStart, from, to, taxView }),
   getTaxSettings: (clientId: number) => invoke<TaxSetting[]>("get_tax_settings", { clientId }),

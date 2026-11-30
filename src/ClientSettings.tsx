@@ -102,7 +102,7 @@ export default function ClientSettings({ client, locked, onReload, onClientUpdat
   const [carry, setCarry] = useState<CarryPreview | null>(null);
   const [carryMsg, setCarryMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [carryBusy, setCarryBusy] = useState(false);
-  const yen = (n: number) => `${n < 0 ? "△" : ""}${Math.abs(n).toLocaleString("ja-JP")}円`;
+  const yen = (n: number) => `${n < 0 ? "▲" : ""}${Math.abs(n).toLocaleString("ja-JP")}円`;
   const showCarry = async () => {
     setCarryMsg(null);
     try {

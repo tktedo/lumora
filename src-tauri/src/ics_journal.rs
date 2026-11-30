@@ -189,6 +189,8 @@ pub struct MissingAccount {
     pub uses: usize,
     /// 同じ区分で作る既存科目の候補(名称からの推定)
     pub template_id: Option<i64>,
+    /// どこに出てきた科目かの手がかり(開始残高: 区分・残高・直前の行)。なければ空
+    pub hint: String,
 }
 
 #[derive(Serialize)]
@@ -263,17 +265,22 @@ pub(super) fn resolve_code(db: &Db, accounts: &[Account], code: i64, name: &str)
 }
 
 impl Db {
-    pub fn count_ics_entries(&self) -> rusqlite::Result<i64> {
-        self.conn
-            .query_row("SELECT COUNT(*) FROM entries WHERE source = 'ics'", [], |r| r.get(0))
+    /// 日付の範囲(from〜to)にある、ICSから取り込んだ仕訳の件数
+    pub fn count_ics_entries(&self, from: &str, to: &str) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM entries WHERE source = 'ics' AND date >= ?1 AND date <= ?2",
+            params![from, to],
+            |r| r.get(0),
+        )
     }
 
-    fn delete_ics_entries(&self) -> rusqlite::Result<usize> {
+    /// 日付の範囲(from〜to)の、ICSから取り込んだ仕訳を消す(範囲の外の期の仕訳は残す)
+    fn delete_ics_entries(&self, from: &str, to: &str) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "DELETE FROM entry_lines WHERE entry_id IN (SELECT id FROM entries WHERE source = 'ics')",
-            [],
+            "DELETE FROM entry_lines WHERE entry_id IN (SELECT id FROM entries WHERE source = 'ics' AND date >= ?1 AND date <= ?2)",
+            params![from, to],
         )?;
-        self.conn.execute("DELETE FROM entries WHERE source = 'ics'", [])
+        self.conn.execute("DELETE FROM entries WHERE source = 'ics' AND date >= ?1 AND date <= ?2", params![from, to])
     }
 
     /// ICSにだけある科目を、顧問先の勘定科目として追加する(区分・決算書科目は手本の科目と同じ)
@@ -299,10 +306,13 @@ impl Db {
                         )
                         .map_err(s)?;
                     added += 1;
-                    self.conn.last_insert_rowid()
+                    let id = self.conn.last_insert_rowid();
+                    self.ensure_account_codes().map_err(s)?; // 手本の科目と同じコードにならないようにする
+                    id
                 }
             };
             self.set_ics_map(account_id, Some(it.code))?;
+            self.claim_ics_code(account_id, it.code).map_err(s)?;
             self.conn
                 .execute(
                     "INSERT INTO ics_accounts (code, name) VALUES (?1, ?2)
@@ -311,6 +321,7 @@ impl Db {
                 )
                 .map_err(s)?;
         }
+        self.ensure_account_codes().map_err(s)?;
         Ok(added)
     }
 
@@ -433,7 +444,7 @@ pub fn preview(db: &Db, text: &str, until: Option<&str>) -> Result<JournalPrevie
     let fallback = accounts.iter().find(|a| a.name == "雑費").map(|a| a.id);
     for (code, name, uses) in unresolved {
         let template_id = template_for(&name, code, &accounts, &resolved).or(fallback);
-        missing.push(MissingAccount { code, template_id, name: normalize(&name), uses });
+        missing.push(MissingAccount { code, template_id, name: normalize(&name), uses, hint: String::new() });
     }
     missing.sort_by(|a, b| b.uses.cmp(&a.uses));
     let groups = group_rows(&parsed.rows);
@@ -443,7 +454,10 @@ pub fn preview(db: &Db, text: &str, until: Option<&str>) -> Result<JournalPrevie
         date_from: parsed.rows.iter().map(|r| r.date.clone()).min().unwrap_or_default(),
         date_to: parsed.rows.iter().map(|r| r.date.clone()).max().unwrap_or_default(),
         missing,
-        existing_ics: db.count_ics_entries().map_err(|e| e.to_string())?,
+        existing_ics: {
+            let (a, b) = row_range(&parsed.rows);
+            db.count_ics_entries(&a, &b).map_err(|e| e.to_string())?
+        },
         parse_errors: parsed.errors,
     })
 }
@@ -466,14 +480,24 @@ fn group_rows(rows: &[JRow]) -> Vec<Vec<usize>> {
     groups
 }
 
+/// 取り込む行の日付の範囲(最小〜最大)。行がなければ、何にも当たらない範囲
+fn row_range(rows: &[JRow]) -> (String, String) {
+    match (rows.iter().map(|r| &r.date).min(), rows.iter().map(|r| &r.date).max()) {
+        (Some(a), Some(b)) => (a.clone(), b.clone()),
+        _ => ("9999-12-31".into(), "0000-01-01".into()),
+    }
+}
+
 /// ICSの仕訳CSVを取り込む。取り込んだ仕訳は確定済み(source = "ics")になる
 pub fn import_journal(db: &Db, client: &Client, text: &str, replace: bool, until: Option<&str>) -> Result<JournalImportResult, String> {
     let parsed = limit_until(parse_journal(text)?, until)?;
     let accounts = db.accounts().map_err(|e| e.to_string())?;
+    // 置き換えるのは、このファイルの日付の範囲にあるICS仕訳だけ(別の期に取り込んだ仕訳は残す)
+    let (range_from, range_to) = row_range(&parsed.rows);
     if replace {
-        db.check_source_unlocked("ics")?;
+        db.check_source_unlocked_in("ics", &range_from, &range_to)?;
     }
-    let existing = db.count_ics_entries().map_err(|e| e.to_string())?;
+    let existing = db.count_ics_entries(&range_from, &range_to).map_err(|e| e.to_string())?;
     if existing > 0 && !replace {
         return Err(format!("すでにICSから取り込んだ仕訳が{existing}件あります。「置き換える」を選んでください"));
     }
@@ -508,7 +532,7 @@ pub fn import_journal(db: &Db, client: &Client, text: &str, replace: bool, until
     let mut res = JournalImportResult::default();
     res.errors.extend(parsed.errors.iter().cloned());
     if replace {
-        res.replaced = db.delete_ics_entries().map_err(|e| e.to_string())?;
+        res.replaced = db.delete_ics_entries(&range_from, &range_to).map_err(|e| e.to_string())?;
     }
 
     // 大量の仕訳を1件ずつ書き込むので、取込の間だけ書き込みの同期を緩める(終わったら戻す)
@@ -612,6 +636,18 @@ pub fn shift_month(m: &str, years: i32) -> String {
     }
 }
 
+/// 日付(YYYY-MM-DD)の1年前。2/29は2/28にする
+pub fn year_ago(d: &str) -> String {
+    let (y, rest) = (d.get(0..4).and_then(|y| y.parse::<i32>().ok()), d.get(4..));
+    match (y, rest) {
+        (Some(y), Some(rest)) => {
+            let rest = if rest == "-02-29" { "-02-28" } else { rest };
+            format!("{:04}{}", y - 1, rest)
+        }
+        _ => d.to_string(),
+    }
+}
+
 pub fn import_prior(db: &Db, text: &str) -> Result<PriorImportResult, String> {
     let parsed = parse_journal(text)?;
     let accounts = db.accounts().map_err(|e| e.to_string())?;
@@ -671,6 +707,16 @@ impl Db {
         })
     }
 
+    /// 期間内に、仕訳(開始残高を除く)があるか。前期の比較に、実際の仕訳を使えるかの判定に使う
+    pub fn has_entries_between(&self, from: &str, to: &str) -> rusqlite::Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM entries WHERE source <> 'ics_opening' AND date >= ?1 AND date <= ?2",
+            params![from, to],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn clear_prior(&self) -> rusqlite::Result<usize> {
         self.conn.execute("DELETE FROM prior_pl", [])
     }
@@ -726,6 +772,12 @@ impl Db {
 #[cfg(test)]
 mod prior_tests {
     use super::*;
+
+    #[test]
+    fn year_ago_handles_leap_day() {
+        assert_eq!(year_ago("2028-02-29"), "2027-02-28");
+        assert_eq!(year_ago("2026-06-01"), "2025-06-01");
+    }
 
     #[test]
     fn shift_month_moves_year() {

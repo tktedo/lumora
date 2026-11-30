@@ -4,9 +4,14 @@ import Overview from "./Overview";
 import EntryForm from "./EntryForm";
 import Journal from "./Journal";
 import TrialBalance from "./TrialBalance";
+import Ledger from "./Ledger";
+import { useNavState } from "./nav";
+import PeriodTab from "./PeriodTab";
+import AccountSettings from "./AccountSettings";
+import BackupPanel from "./BackupPanel";
 import EvidenceTab from "./EvidenceTab";
 import ClaudePanel from "./ClaudePanel";
-import TaxSettings, { summarize } from "./TaxSettings";
+import TaxSettings from "./TaxSettings";
 import Review from "./Review";
 import IcsTab from "./IcsTab";
 import ClientSettings from "./ClientSettings";
@@ -15,9 +20,9 @@ import OpeningBalance from "./OpeningBalance";
 import ClosingTab from "./ClosingTab";
 import FinancialStatements from "./FinancialStatements";
 import type { Preset } from "./EntryForm";
-import { clientFiscalYear, effectiveTaxSetting, fyLabel, periodOptions } from "./util";
+import { effectiveTaxSetting, fyLabel, fyLabelWareki, periodOptions, taxStatusLabel } from "./util";
 
-type Tab = "settings" | "overview" | "review" | "input" | "journal" | "tb" | "closing" | "fs" | "tax" | "evidence" | "ics" | "mf" | "opening" | "claude";
+type Tab = "settings" | "overview" | "periods" | "accounts" | "review" | "input" | "journal" | "tb" | "ledger" | "closing" | "fs" | "tax" | "evidence" | "ics" | "mf" | "opening" | "claude";
 
 /** 左のサイドバー(グループごとに並べる) */
 const SIDEBAR: { group: string | null; items: { id: Tab; label: string }[] }[] = [
@@ -25,8 +30,10 @@ const SIDEBAR: { group: string | null; items: { id: Tab; label: string }[] }[] =
     group: null,
     items: [
       { id: "overview", label: "概要" },
+      { id: "periods", label: "会計期間" },
       { id: "review", label: "確認(証憑)" },
       { id: "settings", label: "事業所設定" },
+      { id: "accounts", label: "勘定科目" },
     ],
   },
   {
@@ -34,6 +41,7 @@ const SIDEBAR: { group: string | null; items: { id: Tab; label: string }[] }[] =
     items: [
       { id: "journal", label: "仕訳帳" },
       { id: "input", label: "振替伝票" },
+      { id: "ledger", label: "総勘定元帳" },
       { id: "tb", label: "試算表" },
       { id: "fs", label: "決算書" },
     ],
@@ -63,10 +71,27 @@ type Props = {
   onClientUpdated: () => Promise<void>;
   onDeleted: () => Promise<void>;
   onOpenSettings: () => void;
+  /** 上のバーに出す、表示中の顧問先と会計期間 */
+  onHeaderInfo?: (info: HeaderInfo | null) => void;
 };
 
-export default function ClientView({ client, refreshKey, onClientUpdated, onDeleted, onOpenSettings }: Props) {
-  const [tab, setTab] = useState<Tab>("overview");
+/** 上のバーに常に出す情報 */
+export type HeaderInfo = {
+  name: string;
+  kind: string;
+  fyLabel: string;
+  warekiLabel: string;
+  tax: string;
+  /** 選べる会計期間(新しい順)と、選んだときの切り替え */
+  periods: { from: string; label: string }[];
+  pick: (from: string) => void;
+  from: string;
+  to: string;
+  current: boolean;
+};
+
+export default function ClientView({ client, refreshKey, onClientUpdated, onDeleted, onOpenSettings, onHeaderInfo }: Props) {
+  const [tab, setTab] = useNavState<Tab>("tab", "overview");
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [subs, setSubs] = useState<SubAccount[]>([]);
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -74,7 +99,7 @@ export default function ClientView({ client, refreshKey, onClientUpdated, onDele
   const [taxSettings, setTaxSettings] = useState<TaxSetting[]>([]);
   // 締めた日付(この日付までの仕訳は変更できない)
   const [locked, setLocked] = useState<string | null>(null);
-  // 修正中の仕訳(あれば仕訳入力タブで編集する)
+  // 修正中の仕訳(あれば振替伝票タブで編集する)
   const [editing, setEditing] = useState<Entry | null>(null);
   // 修正が終わったときに戻るタブ(確認タブから修正したら確認タブへ戻る)
   const [returnTab, setReturnTab] = useState<Tab>("journal");
@@ -113,6 +138,21 @@ export default function ClientView({ client, refreshKey, onClientUpdated, onDele
   };
   // 表示用の顧問先(会計期間だけを、表示中の期に差し替える)。入力・確認・設定など、いまの期で動く画面には、元の client を渡す
   const viewClient: Client = view.current ? client : { ...client, period_from: view.from, period_to: view.to };
+  useEffect(() => {
+    onHeaderInfo?.({
+      name: client.name,
+      kind: client.kind,
+      fyLabel: fyLabel(view.fy, client),
+      warekiLabel: fyLabelWareki(view.fy, client),
+      periods: periods.map((p) => ({ from: p.from, label: `${fyLabel(p.fy, client)}(${p.from} 〜 ${p.to})${p.current ? " 今期" : ""}` })),
+      pick: pickPeriod,
+      tax: taxStatusLabel(effectiveTaxSetting(taxSettings, view.fy).setting),
+      from: view.from, to: view.to,
+      current: view.current,
+    });
+    return () => onHeaderInfo?.(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client.name, client.kind, client.fiscal_end_month, view.fy, view.from, view.to, view.current, taxSettings, entries, client.period_from]);
   const unconfirmed = entries.filter((e) => !e.confirmed).length;
   // 集計系の子画面が再取得するためのバージョン
   const [version, setVersion] = useState(0);
@@ -161,36 +201,23 @@ export default function ClientView({ client, refreshKey, onClientUpdated, onDele
         ))}
       </aside>
       <div className="client-main">
-      <h2 style={{ marginTop: 0 }}>
-        {client.name}<span className="sub"> {client.kind}・{client.fiscal_end_month}月決算・{summarize(effectiveTaxSetting(taxSettings, clientFiscalYear(viewClient)).setting)}</span>
-        {periods.length > 1 && (
-          <select
-            value={view.from}
-            onChange={(e) => pickPeriod(e.target.value)}
-            style={{ marginLeft: 12, fontSize: 14, fontWeight: "normal" }}
-            title="表示する会計期間"
-          >
-            {periods.map((p) => (
-              <option key={p.from} value={p.from}>
-                {fyLabel(p.fy, client)}({p.from} 〜 {p.to}){p.current ? " 今期" : ""}
-              </option>
-            ))}
-          </select>
-        )}
-      </h2>
       {!view.current && (
         <div className="banner">過去の期({view.from} 〜 {view.to})を表示中です。振替伝票・確認・事業所設定などの操作は、いまの会計期間({client.period_from} 〜 {client.period_to})で行います。</div>
       )}
       <div className="panel">
         {error && <div className="error">{error}</div>}
-        {locked && (
-          <div className="banner">🔒 {locked} までの期は締め済みです(仕訳の追加・修正・削除・確定解除はできません)。解除は「事業所設定」から。</div>
-        )}
         {!client.period_from && (
           <div className="banner warn">会計期間が未設定のため、どの日付の仕訳も入力できてしまいます。「事業所設定」で設定してください。</div>
         )}
         {tab === "settings" && (
-          <ClientSettings client={client} locked={locked} onReload={reload} onClientUpdated={onClientUpdated} onDeleted={onDeleted} onGoTax={() => setTab("tax")} />
+          <>
+            <ClientSettings client={client} locked={locked} onReload={reload} onClientUpdated={onClientUpdated} onDeleted={onDeleted} onGoTax={() => setTab("tax")} />
+            <BackupPanel client={client} onRestored={reload} />
+          </>
+        )}
+        {tab === "accounts" && <AccountSettings client={client} accounts={accounts} subs={subs} onChanged={reload} />}
+        {tab === "periods" && (
+          <PeriodTab client={client} periods={periods} viewFrom={view.from} entries={entries} locked={locked} onPick={pickPeriod} onGo={setTab} />
         )}
         {tab === "overview" && (
           <Overview
@@ -211,7 +238,7 @@ export default function ClientView({ client, refreshKey, onClientUpdated, onDele
         {tab === "input" && (
           <EntryForm
             client={client}
-            accounts={accounts}
+            accounts={accounts.filter((a) => a.enabled || (editing?.lines ?? []).some((l) => l.account_id === a.id))}
             subs={subs}
             taxSettings={taxSettings}
             editing={editing}
@@ -224,7 +251,8 @@ export default function ClientView({ client, refreshKey, onClientUpdated, onDele
           />
         )}
         {tab === "journal" && <Journal key={view.from} client={viewClient} accounts={accounts} entries={entries} onChanged={reload} onEdit={startEdit} />}
-        {tab === "tb" && <TrialBalance key={view.from} client={viewClient} version={version} />}
+        {tab === "ledger" && <Ledger key={view.from} client={viewClient} accounts={accounts} subs={subs} entries={entries} version={version} onEdit={startEdit} />}
+        {tab === "tb" && <TrialBalance key={view.from} client={viewClient} version={version} accounts={accounts} subs={subs} entries={entries} onEdit={startEdit} />}
         {tab === "closing" && (
           <ClosingTab
             key={view.from}
